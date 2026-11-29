@@ -18,7 +18,7 @@ COPY prisma ./prisma/
 RUN pnpm install --frozen-lockfile
 
 # Generate Prisma Client
-RUN pnpm run prisma:generate
+RUN pnpm exec prisma generate
 
 # Copy TypeScript source and config
 COPY tsconfig.json tsconfig.build.json nest-cli.json ./
