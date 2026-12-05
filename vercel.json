@@ -1,11 +1,12 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
+  "framework": null,
   "installCommand": "pnpm install --frozen-lockfile",
-  "buildCommand": "pnpm exec prisma generate && pnpm run build",
+  "buildCommand": "pnpm exec prisma generate && pnpm run build && node -e \"require('esbuild').buildSync({ stdin: { contents: 'export { handler as default } from \\\"./dist/vercel.js\\\";', resolveDir: process.cwd(), loader: 'js' }, bundle: true, platform: 'node', target: 'node22', format: 'esm', packages: 'external', outfile: 'api/index.mjs' })\"",
   "functions": {
-    "api/index.ts": {
-      "includeFiles": "{dist,prisma}/**"
+    "api/index.mjs": {
+      "includeFiles": "prisma/**"
     }
   },
   "rewrites": [

@@ -1,8 +1,8 @@
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { NestFactory } from '@nestjs/core';
 import express, { Express, Request, Response } from 'express';
-import { AppModule } from '../dist/app.module.js';
-import { configureArthaApp } from '../dist/app.setup.js';
+import { AppModule } from './app.module';
+import { configureArthaApp } from './app.setup';
 
 let cachedExpressApp: Express | null = null;
 let bootstrapPromise: Promise<Express> | null = null;
@@ -32,7 +32,7 @@ async function getExpressApp(): Promise<Express> {
   return bootstrapPromise;
 }
 
-export default async function handler(
+export async function handler(
   req: Request,
   res: Response,
 ): Promise<void> {
