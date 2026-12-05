@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import esbuild from 'esbuild';
@@ -85,3 +86,23 @@ console.log(`dist-vercel/handler.mjs built; external: ${[...shipped].sort().join
 // No index.html here on purpose: it would shadow the "/" rewrite to /api.
 mkdirSync('public', { recursive: true });
 writeFileSync('public/robots.txt', 'User-agent: *\nDisallow: /\n');
+
+// Apply pending Prisma migrations automatically on Vercel cloud builds
+// (using the unpooled/direct Neon endpoint so advisory locks succeed).
+if (process.env.VERCEL === '1') {
+  const directUrl =
+    process.env.DATABASE_URL_UNPOOLED ||
+    process.env.DATABASE_URL?.replace('-pooler.', '.');
+  if (!directUrl) {
+    throw new Error('DATABASE_URL is not set in Vercel environment');
+  }
+  console.log('Running Prisma migrations on Vercel...');
+  execFileSync(
+    process.execPath,
+    ['./node_modules/prisma/build/index.js', 'migrate', 'deploy'],
+    {
+      stdio: 'inherit',
+      env: { ...process.env, DATABASE_URL: directUrl },
+    },
+  );
+}
