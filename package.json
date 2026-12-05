@@ -68,5 +68,8 @@
     "ts-node": "^10.9.2",
     "tsconfig-paths": "^4.2.0",
     "typescript": "^6.0.2"
+  },
+  "engines": {
+    "node": "22.x"
   }
 }
