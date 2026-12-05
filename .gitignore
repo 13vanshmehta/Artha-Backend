@@ -75,5 +75,4 @@ pids
 report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 .neon
 
-# Vercel ESM bundle
-api/index.mjs
+
