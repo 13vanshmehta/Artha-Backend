@@ -4,6 +4,7 @@
   "framework": null,
   "installCommand": "pnpm install --frozen-lockfile",
   "buildCommand": "pnpm run build:vercel",
+  "outputDirectory": "public",
   "functions": {
     "api/index.mjs": {
       "includeFiles": "prisma/**"

@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
 import esbuild from 'esbuild';
 
 esbuild.buildSync({
@@ -13,3 +14,8 @@ esbuild.buildSync({
   packages: 'external',
   outfile: 'api/index.mjs',
 });
+
+// Vercel requires a static output directory even for API-only projects.
+// No index.html here on purpose: it would shadow the "/" rewrite to /api.
+mkdirSync('public', { recursive: true });
+writeFileSync('public/robots.txt', 'User-agent: *\nDisallow: /\n');
