@@ -220,7 +220,6 @@ export class AnalyticsService {
     currency = 'INR',
     now = new Date(),
   ) {
-    await this.accounts.ensureDefaultAccount(userId);
     const month = resolveClosedRange({ period: 'THIS_MONTH' }, timezone, {
       defaultPeriod: 'THIS_MONTH',
       maxDays: 31,

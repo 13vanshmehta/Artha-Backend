@@ -53,19 +53,18 @@ export function buildPooledDatabaseUrl(
   }
 
   // Neon pooled endpoints (-pooler.*) use pgBouncer, so Prisma needs pgbouncer=true
-  if (
-    parsed.hostname.includes('-pooler.') &&
-    !parsed.searchParams.has('pgbouncer')
-  ) {
+  // and can safely open a slightly wider pool without starving parallel queries.
+  const isNeonPooler = parsed.hostname.includes('-pooler.');
+  if (isNeonPooler && !parsed.searchParams.has('pgbouncer')) {
     parsed.searchParams.set('pgbouncer', 'true');
   }
 
   // Conservative connection pool sizing for Aiven/Neon free-tier limits
   if (!parsed.searchParams.has('connection_limit')) {
-    parsed.searchParams.set(
-      'connection_limit',
-      String(options.connectionLimit),
-    );
+    const effectiveLimit = isNeonPooler
+      ? Math.max(options.connectionLimit, 10)
+      : options.connectionLimit;
+    parsed.searchParams.set('connection_limit', String(effectiveLimit));
   }
   if (!parsed.searchParams.has('pool_timeout')) {
     parsed.searchParams.set('pool_timeout', String(options.poolTimeoutSeconds));

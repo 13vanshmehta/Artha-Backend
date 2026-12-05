@@ -94,17 +94,21 @@ export class AccountsService {
   }
 
   async list(userId: string, includeArchived: boolean): Promise<AccountView[]> {
-    await this.ensureDefaultAccount(userId);
-    const accounts = await this.prisma.account.findMany({
+    const query = {
       where: { userId, ...(includeArchived ? {} : { isArchived: false }) },
       include: ACTIVE_INSTRUMENTS,
       orderBy: [
-        { isDefault: 'desc' },
-        { isArchived: 'asc' },
-        { createdAt: 'asc' },
-        { id: 'asc' },
+        { isDefault: 'desc' as const },
+        { isArchived: 'asc' as const },
+        { createdAt: 'asc' as const },
+        { id: 'asc' as const },
       ],
-    });
+    };
+    let accounts = await this.prisma.account.findMany(query);
+    if (accounts.length === 0) {
+      await this.ensureDefaultAccount(userId);
+      accounts = await this.prisma.account.findMany(query);
+    }
     const balances = await this.balances(
       userId,
       accounts.map((a) => a.id),

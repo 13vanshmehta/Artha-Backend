@@ -34,5 +34,9 @@ async function getExpressApp(): Promise<Express> {
 
 export async function handler(req: Request, res: Response): Promise<void> {
   const app = await getExpressApp();
-  app(req, res);
+  await new Promise<void>((resolve) => {
+    res.once('finish', resolve);
+    res.once('close', resolve);
+    app(req, res);
+  });
 }
