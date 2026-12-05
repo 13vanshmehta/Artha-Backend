@@ -29,6 +29,11 @@ export const LedgerErrors = {
       errorCode: 'TRANSACTION_NOT_FOUND',
       message: 'Transaction not found.',
     }),
+  paymentInstrumentNotFound: () =>
+    new NotFoundException({
+      errorCode: 'PAYMENT_INSTRUMENT_NOT_FOUND',
+      message: 'Payment method not found on this account.',
+    }),
   relatedTransactionNotFound: () =>
     new NotFoundException({
       errorCode: 'RELATED_TRANSACTION_NOT_FOUND',
@@ -56,6 +61,52 @@ export const LedgerErrors = {
       errorCode: 'CATEGORY_TYPE_MISMATCH',
       message: `This transaction needs a category of type ${expected}.`,
     }),
+  paymentMethodRequired: () =>
+    new BadRequestException({
+      errorCode: 'PAYMENT_METHOD_REQUIRED',
+      message:
+        'Choose how you paid from this bank account (UPI, debit card, bank transfer or other).',
+      details: { field: 'paymentMethod' },
+    }),
+  paymentMethodNotAllowed: (accountType: string, allowed: readonly string[]) =>
+    new BadRequestException({
+      errorCode: 'PAYMENT_METHOD_NOT_ALLOWED',
+      message: `This payment method cannot be used with a ${accountType} account.`,
+      details: { field: 'paymentMethod', allowed },
+    }),
+  paymentInstrumentMismatch: () =>
+    new BadRequestException({
+      errorCode: 'PAYMENT_INSTRUMENT_MISMATCH',
+      message:
+        'The payment method must belong to the account the money moves through, and match paymentMethod if both are sent.',
+      details: { field: 'paymentInstrumentId' },
+    }),
+  paymentInstrumentArchived: () =>
+    new BadRequestException({
+      errorCode: 'PAYMENT_INSTRUMENT_ARCHIVED',
+      message:
+        'Removed payment methods cannot be used for new or changed entries.',
+    }),
+  instrumentsNotSupported: () =>
+    new BadRequestException({
+      errorCode: 'INSTRUMENTS_NOT_SUPPORTED',
+      message: 'Cash accounts do not have payment methods.',
+    }),
+  payeeRequired: (type: 'EXPENSE' | 'INCOME') =>
+    new BadRequestException({
+      errorCode: 'PAYEE_REQUIRED',
+      message:
+        type === 'EXPENSE'
+          ? 'Enter who you paid (merchant or person).'
+          : 'Enter who paid you (the source of this income).',
+      details: { field: 'payee' },
+    }),
+  limitReached: (what: string, max: number) =>
+    new UnprocessableEntityException({
+      errorCode: 'LIMIT_REACHED',
+      message: `You can have at most ${max} active ${what}. Archive some first.`,
+      details: { max },
+    }),
   currencyMismatch: () =>
     new BadRequestException({
       errorCode: 'CURRENCY_MISMATCH',
@@ -81,16 +132,33 @@ export const LedgerErrors = {
       message:
         'This clientTransactionId was already used for a different transaction. Generate a new id for a new entry.',
     }),
-  duplicateName: (what: 'account' | 'category') =>
+  vagueCategoryName: () =>
+    new BadRequestException({
+      errorCode: 'CATEGORY_NAME_TOO_VAGUE',
+      message:
+        'Give the category a specific name (for example "Pet Care") instead of "Other".',
+    }),
+  duplicateName: (what: 'account' | 'category' | 'payment method') =>
     new ConflictException({
       errorCode:
-        what === 'account' ? 'ACCOUNT_NAME_TAKEN' : 'CATEGORY_NAME_TAKEN',
+        what === 'account'
+          ? 'ACCOUNT_NAME_TAKEN'
+          : what === 'category'
+            ? 'CATEGORY_NAME_TAKEN'
+            : 'PAYMENT_INSTRUMENT_NAME_TAKEN',
       message: `You already have an active ${what} with this name.`,
+    }),
+  defaultAccountRequired: () =>
+    new BadRequestException({
+      errorCode: 'DEFAULT_ACCOUNT_REQUIRED',
+      message:
+        'Make another account the default instead of unsetting this one.',
     }),
   systemCategoryReadOnly: () =>
     new ConflictException({
       errorCode: 'SYSTEM_CATEGORY_READ_ONLY',
-      message: 'System categories cannot be changed.',
+      message:
+        'Built-in categories cannot be renamed or recoloured. You can hide them (DELETE) or show them again (isArchived: false).',
     }),
   transactionHasRefunds: () =>
     new ConflictException({
@@ -103,17 +171,11 @@ export const LedgerErrors = {
       message: 'Restore this transaction before editing it.',
     }),
 
-  refundExceedsOriginal: (remainingMinor: bigint) =>
+  refundBeforeExpense: (expenseOccurredAt: Date) =>
     new UnprocessableEntityException({
-      errorCode: 'REFUND_EXCEEDS_ORIGINAL',
-      message: 'Total refunds cannot exceed the original expense amount.',
-      details: { remainingRefundableMinor: remainingMinor.toString() },
-    }),
-  amountBelowRefunded: (refundedMinor: bigint) =>
-    new UnprocessableEntityException({
-      errorCode: 'AMOUNT_BELOW_REFUNDED',
+      errorCode: 'REFUND_BEFORE_EXPENSE',
       message:
-        'An expense cannot be reduced below the amount already refunded against it.',
-      details: { refundedMinor: refundedMinor.toString() },
+        'A refund cannot be dated before the expense it refunds. Pick the expense day or later.',
+      details: { expenseOccurredAt: expenseOccurredAt.toISOString() },
     }),
 };

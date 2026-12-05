@@ -15,7 +15,8 @@ export class AppController {
 
   @Get('health')
   @ApiOperation({
-    summary: 'General health check probe for load balancers and reverse proxies',
+    summary:
+      'General health check probe for load balancers and reverse proxies',
   })
   @ApiResponse({ status: 200, description: 'Service is responding' })
   getHealth(): { status: string; uptimeSeconds: number; timestamp: string } {
@@ -24,7 +25,8 @@ export class AppController {
 
   @Get('health/live')
   @ApiOperation({
-    summary: 'Process liveness probe for container orchestrators (Kubernetes/ECS)',
+    summary:
+      'Process liveness probe for container orchestrators (Kubernetes/ECS)',
   })
   @ApiResponse({ status: 200, description: 'Application process is alive' })
   getLiveness() {

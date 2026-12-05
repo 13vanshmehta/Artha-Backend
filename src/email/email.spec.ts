@@ -6,7 +6,11 @@ import { EmailPreviewController } from './email-preview.controller';
 import { EmailRendererService } from './email-renderer.service';
 import { EMAIL_DESIGN_TOKENS } from './email.tokens';
 import { EmailTemplateKey } from './email.types';
-import { escapeHtml, formatEmailCurrency, formatEmailDate } from './email.utils';
+import {
+  escapeHtml,
+  formatEmailCurrency,
+  formatEmailDate,
+} from './email.utils';
 
 describe('Artha Transactional Email System (Unit)', () => {
   let configService: ConfigService<ValidatedEnvConfig, true>;
@@ -31,7 +35,10 @@ describe('Artha Transactional Email System (Unit)', () => {
     } as unknown as ConfigService<ValidatedEnvConfig, true>;
 
     rendererService = new EmailRendererService(configService);
-    previewController = new EmailPreviewController(rendererService, configService);
+    previewController = new EmailPreviewController(
+      rendererService,
+      configService,
+    );
     mailService = new MailService(configService, rendererService);
   });
 
@@ -134,7 +141,9 @@ describe('Artha Transactional Email System (Unit)', () => {
       expect(rendered.subject).toBe('Your Artha verification code');
       expect(rendered.html).toContain('654321');
       expect(rendered.html).toContain('Valid for 10 minutes');
-      expect(rendered.text).toContain('Your Artha verification code is: 654321');
+      expect(rendered.text).toContain(
+        'Your Artha verification code is: 654321',
+      );
     });
 
     it('renders password reset email without leaking secrets in the link', () => {
@@ -171,7 +180,9 @@ describe('Artha Transactional Email System (Unit)', () => {
         groupName: 'Manali Vacation',
         role: 'Admin',
       });
-      expect(rendered.subject).toBe("You've been invited to an Artha expense group");
+      expect(rendered.subject).toBe(
+        "You've been invited to an Artha expense group",
+      );
       expect(rendered.html).toContain('Manali Vacation');
       expect(rendered.html).toContain('Priya Sharma');
       expect(rendered.text).toContain('Manali Vacation');
@@ -188,7 +199,9 @@ describe('Artha Transactional Email System (Unit)', () => {
         currency: 'INR',
         splitShareAmount: 625,
       });
-      expect(rendered.subject).toBe('A new expense was added to your Artha group');
+      expect(rendered.subject).toBe(
+        'A new expense was added to your Artha group',
+      );
       expect(rendered.html).toContain('Mountain Cafe');
       expect(rendered.html).toContain('₹2,500.00');
       expect(rendered.html).toContain('₹625.00');
@@ -227,9 +240,9 @@ describe('Artha Transactional Email System (Unit)', () => {
     });
 
     it('throws 404 for nonexistent template keys', () => {
-      expect(() =>
-        previewController.renderPreview('non_existent_key'),
-      ).toThrow(NotFoundException);
+      expect(() => previewController.renderPreview('non_existent_key')).toThrow(
+        NotFoundException,
+      );
     });
 
     it('blocks preview endpoints in production mode', () => {

@@ -1,22 +1,64 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
-import { Account, AccountType, Prisma } from '@prisma/client';
+import { Injectable } from '@nestjs/common';
+import {
+  Account,
+  AccountType,
+  PaymentInstrument,
+  PaymentMethod,
+  Prisma,
+} from '@prisma/client';
 import { minorToString } from '../../common/money/money';
 import { PrismaService } from '../../prisma/prisma.service';
 import { LedgerErrors } from '../shared/ledger-errors';
+import {
+  INSTRUMENT_ACCOUNT_TYPES,
+  isMethodAllowed,
+  PAYMENT_RULES,
+} from '../shared/payment-rules';
 import { CreateAccountDto, UpdateAccountDto } from './accounts.dto';
+
+export const MAX_ACTIVE_ACCOUNTS = 50;
+
+export interface PaymentInstrumentView {
+  id: string;
+  accountId: string;
+  method: PaymentMethod;
+  label: string;
+  isArchived: boolean;
+  createdAt: string;
+}
 
 export interface AccountView {
   id: string;
   name: string;
   type: AccountType;
+  institution: string | null;
   currency: string;
   openingBalanceMinor: string;
   currentBalanceMinor: string;
   isDefault: boolean;
   isArchived: boolean;
+  /** Payment methods this account accepts, and the one assumed when none is sent. */
+  paymentMethods: {
+    allowed: readonly PaymentMethod[];
+    default: PaymentMethod | null;
+    supportsInstruments: boolean;
+  };
+  /** Active user-defined instruments (cards, UPI handles, ...), oldest first. */
+  paymentInstruments: PaymentInstrumentView[];
   createdAt: string;
   updatedAt: string;
 }
+
+type AccountWithInstruments = Account & {
+  paymentInstruments?: PaymentInstrument[];
+};
+
+const ACTIVE_INSTRUMENTS = {
+  paymentInstruments: {
+    where: { isArchived: false },
+    orderBy: [{ createdAt: 'asc' as const }, { id: 'asc' as const }],
+  },
+};
 
 type Db = PrismaService | Prisma.TransactionClient;
 
@@ -55,6 +97,7 @@ export class AccountsService {
     await this.ensureDefaultAccount(userId);
     const accounts = await this.prisma.account.findMany({
       where: { userId, ...(includeArchived ? {} : { isArchived: false }) },
+      include: ACTIVE_INSTRUMENTS,
       orderBy: [
         { isDefault: 'desc' },
         { isArchived: 'asc' },
@@ -70,7 +113,11 @@ export class AccountsService {
   }
 
   async get(userId: string, accountId: string): Promise<AccountView> {
-    const account = await this.findOwned(userId, accountId);
+    const account = await this.prisma.account.findFirst({
+      where: { id: accountId, userId },
+      include: ACTIVE_INSTRUMENTS,
+    });
+    if (!account) throw LedgerErrors.accountNotFound();
     const balances = await this.balances(userId, [account.id]);
     return this.serialize(account, balances.get(account.id) ?? 0n);
   }
@@ -78,6 +125,11 @@ export class AccountsService {
   async create(userId: string, dto: CreateAccountDto): Promise<AccountView> {
     try {
       const account = await this.prisma.$transaction(async (tx) => {
+        const active = await tx.account.count({
+          where: { userId, isArchived: false },
+        });
+        if (active >= MAX_ACTIVE_ACCOUNTS)
+          throw LedgerErrors.limitReached('accounts', MAX_ACTIVE_ACCOUNTS);
         const hasDefault = await tx.account.count({
           where: { userId, isDefault: true },
         });
@@ -93,6 +145,7 @@ export class AccountsService {
             userId,
             name: dto.name,
             type: dto.type,
+            institution: dto.institution ?? null,
             currency: dto.currency ?? 'INR',
             openingBalanceMinor:
               dto.openingBalanceMinor ??
@@ -103,7 +156,7 @@ export class AccountsService {
           },
         });
       });
-      return this.serialize(account, 0n);
+      return this.serialize(account, account.openingBalanceMinor);
     } catch (err) {
       if (isUniqueViolation(err)) throw LedgerErrors.duplicateName('account');
       throw err;
@@ -116,12 +169,20 @@ export class AccountsService {
     dto: UpdateAccountDto,
   ): Promise<AccountView> {
     const current = await this.findOwned(userId, accountId);
-    if (dto.isDefault === false) {
-      throw new BadRequestException({
-        errorCode: 'VALIDATION_ERROR',
-        message:
-          'isDefault only accepts true. Make another account the default instead.',
+    // `false` is a no-op on a non-default account (clients send the whole
+    // form); the default can only move by making another account default.
+    if (dto.isDefault === false && current.isDefault) {
+      throw LedgerErrors.defaultAccountRequired();
+    }
+    if (dto.type !== undefined && dto.type !== current.type) {
+      await this.assertInstrumentsFit(current.id, dto.type);
+    }
+    if (dto.isArchived === false && current.isArchived) {
+      const active = await this.prisma.account.count({
+        where: { userId, isArchived: false },
       });
+      if (active >= MAX_ACTIVE_ACCOUNTS)
+        throw LedgerErrors.limitReached('accounts', MAX_ACTIVE_ACCOUNTS);
     }
     const willBeArchived = dto.isArchived ?? current.isArchived;
     if (dto.isDefault === true && willBeArchived) {
@@ -141,6 +202,9 @@ export class AccountsService {
           data: {
             ...(dto.name !== undefined ? { name: dto.name } : {}),
             ...(dto.type !== undefined ? { type: dto.type } : {}),
+            ...(dto.institution !== undefined
+              ? { institution: dto.institution }
+              : {}),
             ...(dto.openingBalanceMinor !== undefined
               ? { openingBalanceMinor: dto.openingBalanceMinor }
               : {}),
@@ -258,16 +322,61 @@ export class AccountsService {
     return result;
   }
 
-  serialize(account: Account, balance: bigint): AccountView {
+  /**
+   * Changing an account's type must not strand its instruments: e.g. a bank
+   * account with a debit card cannot become CASH until the card is removed.
+   */
+  private async assertInstrumentsFit(
+    accountId: string,
+    type: AccountType,
+  ): Promise<void> {
+    const instruments = await this.prisma.paymentInstrument.findMany({
+      where: { accountId, isArchived: false },
+      select: { method: true },
+    });
+    if (instruments.length === 0) return;
+    if (
+      !INSTRUMENT_ACCOUNT_TYPES.includes(type) ||
+      instruments.some((i) => !isMethodAllowed(type, i.method))
+    ) {
+      throw LedgerErrors.paymentMethodNotAllowed(
+        type,
+        PAYMENT_RULES[type].allowed,
+      );
+    }
+  }
+
+  static serializeInstrument(i: PaymentInstrument): PaymentInstrumentView {
+    return {
+      id: i.id,
+      accountId: i.accountId,
+      method: i.method,
+      label: i.label,
+      isArchived: i.isArchived,
+      createdAt: i.createdAt.toISOString(),
+    };
+  }
+
+  serialize(account: AccountWithInstruments, balance: bigint): AccountView {
+    const rules = PAYMENT_RULES[account.type];
     return {
       id: account.id,
       name: account.name,
       type: account.type,
+      institution: account.institution,
       currency: account.currency,
       openingBalanceMinor: minorToString(account.openingBalanceMinor),
       currentBalanceMinor: minorToString(balance),
       isDefault: account.isDefault,
       isArchived: account.isArchived,
+      paymentMethods: {
+        allowed: rules.allowed,
+        default: rules.default,
+        supportsInstruments: INSTRUMENT_ACCOUNT_TYPES.includes(account.type),
+      },
+      paymentInstruments: (account.paymentInstruments ?? []).map((i) =>
+        AccountsService.serializeInstrument(i),
+      ),
       createdAt: account.createdAt.toISOString(),
       updatedAt: account.updatedAt.toISOString(),
     };

@@ -60,7 +60,10 @@ export class AuthController {
   @ApiOperation({
     summary: 'Register a new Artha account and dispatch a 6-digit email OTP',
   })
-  @ApiResponse({ status: 201, description: 'Account created in unverified state' })
+  @ApiResponse({
+    status: 201,
+    description: 'Account created in unverified state',
+  })
   @ApiResponse({ status: 409, description: 'Email already registered' })
   async register(@Body() dto: RegisterDto, @Req() req: Request) {
     return this.authService.register(dto, this.extractMeta(req));
@@ -85,10 +88,17 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiOperation({
-    summary: 'Confirm 6-digit email OTP and issue an authenticated Artha session',
+    summary:
+      'Confirm 6-digit email OTP and issue an authenticated Artha session',
   })
-  @ApiResponse({ status: 200, description: 'Email verified and session issued' })
-  @ApiResponse({ status: 400, description: 'Invalid, expired, or consumed OTP' })
+  @ApiResponse({
+    status: 200,
+    description: 'Email verified and session issued',
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Invalid, expired, or consumed OTP',
+  })
   async confirmEmailVerification(
     @Body() dto: ConfirmEmailVerificationDto,
     @Req() req: Request,
@@ -105,7 +115,10 @@ export class AuthController {
   @ApiOperation({ summary: 'Authenticate with email and password' })
   @ApiResponse({ status: 200, description: 'Authenticated session issued' })
   @ApiResponse({ status: 401, description: 'Invalid email or password' })
-  @ApiResponse({ status: 403, description: 'Email unverified or account disabled' })
+  @ApiResponse({
+    status: 403,
+    description: 'Email unverified or account disabled',
+  })
   async login(@Body() dto: LoginDto, @Req() req: Request) {
     return this.authService.login(dto, this.extractMeta(req));
   }
@@ -129,7 +142,10 @@ export class AuthController {
       'Reset password using a single-use reset token and revoke active sessions',
   })
   @ApiResponse({ status: 200, description: 'Password reset completed' })
-  @ApiResponse({ status: 400, description: 'Invalid, expired, or reused token' })
+  @ApiResponse({
+    status: 400,
+    description: 'Invalid, expired, or reused token',
+  })
   async resetPassword(@Body() dto: ResetPasswordDto, @Req() req: Request) {
     return this.authService.resetPassword(dto, this.extractMeta(req));
   }
@@ -195,9 +211,15 @@ export class AuthController {
     summary:
       'Request an email address change and dispatch a 6-digit OTP to the new address. Requires current password or a recent /auth/reauthenticate.',
   })
-  @ApiResponse({ status: 200, description: 'Verification code dispatched to new email' })
+  @ApiResponse({
+    status: 200,
+    description: 'Verification code dispatched to new email',
+  })
   @ApiResponse({ status: 401, description: 'Re-authentication required' })
-  @ApiResponse({ status: 409, description: 'Email already registered to another account' })
+  @ApiResponse({
+    status: 409,
+    description: 'Email already registered to another account',
+  })
   async requestEmailChange(
     @CurrentUser() user: AuthenticatedPrincipal,
     @Body() dto: RequestEmailChangeDto,
@@ -217,10 +239,14 @@ export class AuthController {
   @ApiBearerAuth()
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiOperation({
-    summary: 'Confirm the 6-digit OTP and apply the pending email address change',
+    summary:
+      'Confirm the 6-digit OTP and apply the pending email address change',
   })
   @ApiResponse({ status: 200, description: 'Email address updated' })
-  @ApiResponse({ status: 400, description: 'Invalid, expired, or consumed OTP' })
+  @ApiResponse({
+    status: 400,
+    description: 'Invalid, expired, or consumed OTP',
+  })
   async confirmEmailChange(
     @CurrentUser() user: AuthenticatedPrincipal,
     @Body() dto: ConfirmEmailChangeDto,
@@ -259,7 +285,8 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({
-    summary: 'Link a verified Google identity to the currently authenticated user',
+    summary:
+      'Link a verified Google identity to the currently authenticated user',
   })
   async linkGoogle(
     @CurrentUser() user: AuthenticatedPrincipal,
@@ -282,7 +309,8 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({
-    summary: 'Link a verified Apple identity to the currently authenticated user',
+    summary:
+      'Link a verified Apple identity to the currently authenticated user',
   })
   async linkApple(
     @CurrentUser() user: AuthenticatedPrincipal,
@@ -340,7 +368,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Revoke the current session and its refresh tokens' })
+  @ApiOperation({
+    summary: 'Revoke the current session and its refresh tokens',
+  })
   async logout(
     @CurrentUser() user: AuthenticatedPrincipal,
     @Body() dto: LogoutDto,
@@ -359,7 +389,8 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({
-    summary: 'Revoke all active sessions across all devices for the current user',
+    summary:
+      'Revoke all active sessions across all devices for the current user',
   })
   async logoutAll(
     @CurrentUser() user: AuthenticatedPrincipal,
@@ -434,8 +465,7 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({
-    summary:
-      'Revoke all active sessions except the current device session',
+    summary: 'Revoke all active sessions except the current device session',
   })
   async revokeOtherSessions(
     @CurrentUser() user: AuthenticatedPrincipal,

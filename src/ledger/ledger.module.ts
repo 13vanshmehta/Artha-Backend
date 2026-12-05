@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AccountsController } from './accounts/accounts.controller';
 import { AccountsService } from './accounts/accounts.service';
+import { PaymentInstrumentsService } from './accounts/payment-instruments.service';
 import { AnalyticsController } from './analytics/analytics.controller';
 import { AnalyticsService } from './analytics/analytics.service';
 import { CategoriesController } from './categories/categories.controller';
@@ -22,6 +23,7 @@ import { TransactionsService } from './transactions/transactions.service';
   ],
   providers: [
     AccountsService,
+    PaymentInstrumentsService,
     CategoriesService,
     TransactionsService,
     AnalyticsService,

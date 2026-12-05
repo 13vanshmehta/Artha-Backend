@@ -215,4 +215,3 @@ export class GroupsController {
     return { member };
   }
 }
-

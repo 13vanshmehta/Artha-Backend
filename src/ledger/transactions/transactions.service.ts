@@ -1,5 +1,11 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { Prisma, Transaction, TransactionType } from '@prisma/client';
+import {
+  Account,
+  PaymentMethod,
+  Prisma,
+  Transaction,
+  TransactionType,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   addDays,
@@ -10,13 +16,18 @@ import {
 } from '../../common/time/local-calendar';
 import { resolveOpenRange } from '../shared/date-range';
 import { LedgerErrors } from '../shared/ledger-errors';
+import { notHiddenBy, visibleTo } from '../categories/categories.service';
+import { PAYMENT_RULES, isMethodAllowed } from '../shared/payment-rules';
 import {
   buildDraft,
   expectedCategoryType,
   fingerprintDraft,
   inputFromStored,
   mergePatch,
+  PAYEE_REQUIRED,
+  paymentAccountId,
   TransactionDraft,
+  TransactionInput,
 } from './transaction-rules';
 import {
   afterCursor,
@@ -82,6 +93,16 @@ function parseOccurredAt(
   return date;
 }
 
+/** The stored counterpart of paymentAccountId(). */
+function paymentAccountIdOf(t: Transaction): string | null {
+  return t.type === TransactionType.EXPENSE ||
+    t.type === TransactionType.TRANSFER
+    ? t.sourceAccountId
+    : t.type === TransactionType.INCOME || t.type === TransactionType.REFUND
+      ? t.destinationAccountId
+      : null;
+}
+
 function isClientIdConflict(err: unknown): boolean {
   if (
     !(err instanceof Prisma.PrismaClientKnownRequestError) ||
@@ -114,89 +135,13 @@ export class TransactionsService {
     userId: string,
     dto: CreateTransactionDto,
   ): Promise<CreateResult> {
-    const UUID_REGEX =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-    let categoryId =
-      dto.categoryId && UUID_REGEX.test(dto.categoryId)
-        ? dto.categoryId
-        : undefined;
-
-    if (!categoryId && dto.category) {
-      const expectedType = expectedCategoryType(dto.type);
-      const match = await this.prisma.category.findFirst({
-        where: {
-          name: { equals: dto.category.trim(), mode: 'insensitive' },
-          ...(expectedType ? { type: expectedType } : {}),
-          OR: [{ isSystem: true }, { userId }],
-        },
-      });
-      if (match) {
-        categoryId = match.id;
-      } else if (expectedType) {
-        const fallback = await this.prisma.category.findFirst({
-          where: {
-            type: expectedType,
-            OR: [{ isSystem: true }, { userId }],
-          },
-          orderBy: { isSystem: 'desc' },
-        });
-        if (fallback) categoryId = fallback.id;
-      }
-    }
-
-    let sourceAccountId =
-      dto.sourceAccountId ??
-      (dto.type === TransactionType.EXPENSE ||
-      dto.type === TransactionType.TRANSFER
-        ? dto.accountId
-        : undefined);
-    let destinationAccountId =
-      dto.destinationAccountId ??
-      (dto.type === TransactionType.INCOME ||
-      dto.type === TransactionType.REFUND
-        ? dto.accountId
-        : dto.type === TransactionType.TRANSFER
-        ? dto.destinationAccountId
-        : undefined);
-
-    if (sourceAccountId && !UUID_REGEX.test(sourceAccountId)) {
-      const defaultAcc =
-        (await this.prisma.account.findFirst({
-          where: { userId, isDefault: true },
-        })) ??
-        (await this.prisma.account.findFirst({ where: { userId } }));
-      sourceAccountId = defaultAcc?.id;
-    }
-
-    if (destinationAccountId && !UUID_REGEX.test(destinationAccountId)) {
-      const defaultAcc =
-        (await this.prisma.account.findFirst({
-          where: { userId, isDefault: true },
-        })) ??
-        (await this.prisma.account.findFirst({ where: { userId } }));
-      destinationAccountId = defaultAcc?.id;
-    }
-
     const draft = buildDraft({
       type: dto.type,
-      amountMinor:
-        dto.amountMinor ??
-        (dto.amount !== undefined
-          ? BigInt(Math.round(Number(dto.amount) * 100))
-          : undefined),
-      occurredAt: parseOccurredAt(dto.occurredAt ?? dto.incurredAt),
-      categoryId,
-      sourceAccountId,
-      destinationAccountId,
-      accountId:
-        dto.type === TransactionType.ADJUSTMENT ? dto.accountId : undefined,
-      direction: dto.direction ?? dto.adjustmentDirection,
-      paymentMethod: dto.paymentMethod,
-      payee: dto.payee ?? dto.merchant,
-      note: dto.note ?? dto.reason ?? dto.notes,
-      relatedTransactionId:
-        dto.relatedTransactionId ?? dto.originalTransactionId,
+      ...(await this.canonicalFields(userId, dto.type, dto)),
     });
+    if (PAYEE_REQUIRED.has(draft.type) && !draft.payee) {
+      throw LedgerErrors.payeeRequired(draft.type as 'EXPENSE' | 'INCOME');
+    }
     const fingerprint = fingerprintDraft(draft);
 
     const prior = await this.findByClientId(userId, dto.clientTransactionId);
@@ -210,6 +155,8 @@ export class TransactionsService {
             userId,
             ...draft,
             categoryId: resolved.categoryId,
+            paymentMethod: resolved.paymentMethod,
+            paymentInstrumentId: resolved.paymentInstrumentId,
             currency: resolved.currency,
             clientTransactionId: dto.clientTransactionId,
             requestFingerprint: fingerprint,
@@ -228,6 +175,92 @@ export class TransactionsService {
       }
       throw err;
     }
+  }
+
+  /**
+   * Maps a create/update body (canonical fields plus legacy aliases) onto the
+   * ledger's canonical input. `undefined` = not sent, `null` = clear. The
+   * canonical field always wins over its alias. A category *name* is only a
+   * fallback for clients that do not hold ids, and must match one of the
+   * user's active categories exactly — it never silently picks another.
+   */
+  private async canonicalFields(
+    userId: string,
+    type: TransactionType,
+    dto: CreateTransactionDto | UpdateTransactionDto,
+  ): Promise<Omit<TransactionInput, 'type'>> {
+    const pick = <T>(canonical: T | undefined, alias: T | undefined) =>
+      canonical !== undefined ? canonical : alias;
+
+    let categoryId = dto.categoryId;
+    if (categoryId === undefined && dto.category) {
+      const expected = expectedCategoryType(type);
+      const match = expected
+        ? await this.prisma.category.findFirst({
+            where: {
+              AND: [
+                visibleTo(userId),
+                notHiddenBy(userId),
+                {
+                  type: expected,
+                  isArchived: false,
+                  name: { equals: dto.category, mode: 'insensitive' },
+                },
+              ],
+            },
+            orderBy: { isSystem: 'asc' },
+            select: { id: true },
+          })
+        : null;
+      if (match) categoryId = match.id;
+      else if (
+        type === TransactionType.EXPENSE ||
+        type === TransactionType.INCOME
+      )
+        throw LedgerErrors.categoryNotFound();
+    }
+
+    const isAdjustment = type === TransactionType.ADJUSTMENT;
+    // `accountId` is the ADJUSTMENT field; older clients also send it as the
+    // single account of other types, so map it where it is unambiguous.
+    const sourceAccountId = pick(
+      dto.sourceAccountId,
+      type === TransactionType.EXPENSE || type === TransactionType.TRANSFER
+        ? dto.accountId
+        : undefined,
+    );
+    const destinationAccountId = pick(
+      dto.destinationAccountId,
+      type === TransactionType.INCOME || type === TransactionType.REFUND
+        ? dto.accountId
+        : undefined,
+    );
+
+    return {
+      amountMinor:
+        dto.amountMinor ??
+        (dto.amount !== undefined
+          ? BigInt(Math.round(dto.amount * 100))
+          : undefined),
+      occurredAt: parseOccurredAt(pick(dto.occurredAt, dto.incurredAt)),
+      categoryId,
+      // For ADJUSTMENT only the canonical fields pass through, so the type
+      // rules can reject them instead of them being silently dropped.
+      sourceAccountId: isAdjustment ? dto.sourceAccountId : sourceAccountId,
+      destinationAccountId: isAdjustment
+        ? dto.destinationAccountId
+        : destinationAccountId,
+      accountId: isAdjustment ? dto.accountId : undefined,
+      direction: pick(dto.direction, dto.adjustmentDirection ?? undefined),
+      paymentMethod: dto.paymentMethod,
+      paymentInstrumentId: dto.paymentInstrumentId,
+      payee: pick(dto.payee, dto.merchant),
+      note: pick(dto.note, pick(dto.reason, dto.notes)),
+      relatedTransactionId: pick(
+        dto.relatedTransactionId,
+        dto.originalTransactionId,
+      ),
+    };
   }
 
   private async findByClientId(userId: string, clientTransactionId: string) {
@@ -290,16 +323,28 @@ export class TransactionsService {
     }
     if (q.type?.length) and.push({ type: { in: q.type } });
     if (q.categoryIds?.length) and.push({ categoryId: { in: q.categoryIds } });
-    if (q.accountIds?.length) {
+    const accountIds = [
+      ...(q.accountIds ?? []),
+      ...[q.accountId, q.sourceAccountId, q.destinationAccountId].filter(
+        (v): v is string => Boolean(v),
+      ),
+    ];
+    if (accountIds.length) {
       and.push({
         OR: [
-          { sourceAccountId: { in: q.accountIds } },
-          { destinationAccountId: { in: q.accountIds } },
+          { sourceAccountId: { in: accountIds } },
+          { destinationAccountId: { in: accountIds } },
         ],
       });
     }
-    if (q.paymentMethods?.length)
-      and.push({ paymentMethod: { in: q.paymentMethods } });
+    const paymentMethods = [
+      ...(q.paymentMethods ?? []),
+      ...(q.paymentMethod ? [q.paymentMethod] : []),
+    ];
+    if (paymentMethods.length)
+      and.push({ paymentMethod: { in: paymentMethods } });
+    if (q.paymentInstrumentIds?.length)
+      and.push({ paymentInstrumentId: { in: q.paymentInstrumentIds } });
     if (q.minAmount !== undefined || q.maxAmount !== undefined) {
       and.push({
         amountMinor: {
@@ -384,88 +429,62 @@ export class TransactionsService {
       const current = await this.findOwned(tx, userId, id);
       if (current.deletedAt) throw LedgerErrors.transactionDeleted();
 
-      const UUID_REGEX =
-        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-      let categoryId =
-        dto.categoryId && UUID_REGEX.test(dto.categoryId)
-          ? dto.categoryId
-          : undefined;
-
-      if (!categoryId && dto.category && typeof dto.category === 'string') {
-        const expectedType = expectedCategoryType(current.type);
-        const match = await this.prisma.category.findFirst({
-          where: {
-            name: { equals: dto.category.trim(), mode: 'insensitive' },
-            ...(expectedType ? { type: expectedType } : {}),
-            OR: [{ isSystem: true }, { userId }],
-          },
-        });
-        if (match) categoryId = match.id;
+      const patch = await this.canonicalFields(userId, current.type, dto);
+      // Moving the entry to another account without choosing a new way to
+      // pay resets the method: the old one may not exist on the new account.
+      const payingAccountChanged =
+        (patch.sourceAccountId !== undefined &&
+          patch.sourceAccountId !== current.sourceAccountId &&
+          (current.type === TransactionType.EXPENSE ||
+            current.type === TransactionType.TRANSFER)) ||
+        (patch.destinationAccountId !== undefined &&
+          patch.destinationAccountId !== current.destinationAccountId &&
+          (current.type === TransactionType.INCOME ||
+            current.type === TransactionType.REFUND));
+      if (
+        payingAccountChanged &&
+        patch.paymentMethod === undefined &&
+        patch.paymentInstrumentId === undefined
+      ) {
+        patch.paymentMethod = null;
+        patch.paymentInstrumentId = null;
+      }
+      // Choosing a different plain method drops an instrument of another kind.
+      if (
+        patch.paymentMethod !== undefined &&
+        patch.paymentInstrumentId === undefined &&
+        patch.paymentMethod !== current.paymentMethod
+      ) {
+        patch.paymentInstrumentId = null;
       }
 
-      let sourceAccountId =
-        dto.sourceAccountId ??
-        (current.type === TransactionType.EXPENSE ||
-        current.type === TransactionType.TRANSFER
-          ? dto.accountId
-          : undefined);
-      let destinationAccountId =
-        dto.destinationAccountId ??
-        (current.type === TransactionType.INCOME ||
-        current.type === TransactionType.REFUND
-          ? dto.accountId
-          : current.type === TransactionType.TRANSFER
-          ? dto.destinationAccountId
-          : undefined);
-
-      if (sourceAccountId && !UUID_REGEX.test(sourceAccountId)) {
-        const defaultAcc =
-          (await this.prisma.account.findFirst({
-            where: { userId, isDefault: true },
-          })) ??
-          (await this.prisma.account.findFirst({ where: { userId } }));
-        sourceAccountId = defaultAcc?.id;
+      const draft = buildDraft(mergePatch(inputFromStored(current), patch));
+      // Older entries may have no payee; only block clearing an existing one.
+      if (
+        PAYEE_REQUIRED.has(draft.type) &&
+        !draft.payee &&
+        (current.payee !== null || patch.payee !== undefined)
+      ) {
+        throw LedgerErrors.payeeRequired(draft.type as 'EXPENSE' | 'INCOME');
       }
-
-      if (destinationAccountId && !UUID_REGEX.test(destinationAccountId)) {
-        const defaultAcc =
-          (await this.prisma.account.findFirst({
-            where: { userId, isDefault: true },
-          })) ??
-          (await this.prisma.account.findFirst({ where: { userId } }));
-        destinationAccountId = defaultAcc?.id;
-      }
-
-      const draft = buildDraft(
-        mergePatch(inputFromStored(current), {
-          amountMinor:
-            dto.amountMinor ??
-            (dto.amount !== undefined
-              ? BigInt(Math.round(Number(dto.amount) * 100))
-              : undefined),
-          occurredAt: parseOccurredAt(dto.occurredAt ?? dto.incurredAt),
-          categoryId,
-          sourceAccountId,
-          destinationAccountId,
-          accountId:
-            current.type === TransactionType.ADJUSTMENT ? dto.accountId : undefined,
-          direction: dto.direction ?? dto.adjustmentDirection,
-          paymentMethod: dto.paymentMethod,
-          payee: dto.payee ?? dto.merchant,
-          note: dto.note !== undefined ? dto.note : (dto.reason ?? dto.notes),
-          relatedTransactionId:
-            dto.relatedTransactionId ?? dto.originalTransactionId,
-        }),
-      );
       const resolved = await this.resolveReferences(tx, userId, draft, current);
 
+      // An expense cannot move to after money was already refunded for it.
       if (
         current.type === TransactionType.EXPENSE &&
-        draft.amountMinor < current.amountMinor
+        draft.occurredAt > current.occurredAt
       ) {
-        const refunded = await this.refundedAgainst(tx, current.id);
-        if (draft.amountMinor < refunded)
-          throw LedgerErrors.amountBelowRefunded(refunded);
+        const firstRefund = await tx.transaction.findFirst({
+          where: {
+            relatedTransactionId: current.id,
+            type: TransactionType.REFUND,
+            deletedAt: null,
+          },
+          orderBy: { occurredAt: 'asc' },
+          select: { occurredAt: true },
+        });
+        if (firstRefund && firstRefund.occurredAt < draft.occurredAt)
+          throw LedgerErrors.refundBeforeExpense(draft.occurredAt);
       }
 
       // requestFingerprint is left as-is: it describes the original create
@@ -479,7 +498,8 @@ export class TransactionsService {
           sourceAccountId: draft.sourceAccountId,
           destinationAccountId: draft.destinationAccountId,
           adjustmentDirection: draft.adjustmentDirection,
-          paymentMethod: draft.paymentMethod,
+          paymentMethod: resolved.paymentMethod,
+          paymentInstrumentId: resolved.paymentInstrumentId,
           payee: draft.payee,
           note: draft.note,
           relatedTransactionId: draft.relatedTransactionId,
@@ -513,7 +533,7 @@ export class TransactionsService {
     return this.get(userId, result.id);
   }
 
-  /** Undo for delete. Idempotent. A refund is re-checked against its expense. */
+  /** Undo for delete. Idempotent. A refund needs its expense to be live. */
   async restore(userId: string, id: string): Promise<TransactionView> {
     await this.prisma.$transaction(async (tx) => {
       await this.lockRow(tx, userId, id);
@@ -533,10 +553,6 @@ export class TransactionsService {
             'Restore the original expense before restoring its refund.',
           );
         }
-        const refunded = await this.refundedAgainst(tx, original.id);
-        const remaining = original.amountMinor - refunded;
-        if (current.amountMinor > remaining)
-          throw LedgerErrors.refundExceedsOriginal(remaining);
       }
       await tx.transaction.update({
         where: { id: current.id },
@@ -605,7 +621,12 @@ export class TransactionsService {
     userId: string,
     draft: TransactionDraft,
     current: Transaction | null,
-  ): Promise<{ currency: string; categoryId: string | null }> {
+  ): Promise<{
+    currency: string;
+    categoryId: string | null;
+    paymentMethod: PaymentMethod | null;
+    paymentInstrumentId: string | null;
+  }> {
     const accountIds = [
       draft.sourceAccountId,
       draft.destinationAccountId,
@@ -650,19 +671,21 @@ export class TransactionsService {
         );
       }
       if (original.currency !== currency) throw LedgerErrors.currencyMismatch();
-      const refunded = await this.refundedAgainst(tx, original.id, current?.id);
-      const remaining = original.amountMinor - refunded;
-      if (draft.amountMinor > remaining)
-        throw LedgerErrors.refundExceedsOriginal(remaining);
+      if (draft.occurredAt < original.occurredAt)
+        throw LedgerErrors.refundBeforeExpense(original.occurredAt);
+      // The amount is not capped: a refund may be partial, or more than was
+      // paid (compensation, cashback on a cancellation).
       categoryId = categoryId ?? original.categoryId;
     }
 
     if (categoryId) {
       const category = await tx.category.findFirst({
         where: { id: categoryId, OR: [{ isSystem: true }, { userId }] },
+        include: { hiddenBy: { where: { userId }, select: { userId: true } } },
       });
       if (!category) throw LedgerErrors.categoryNotFound();
-      if (category.isArchived && category.id !== current?.categoryId) {
+      const unavailable = category.isArchived || category.hiddenBy.length > 0;
+      if (unavailable && category.id !== current?.categoryId) {
         throw LedgerErrors.categoryArchived();
       }
       const expected = expectedCategoryType(draft.type);
@@ -671,6 +694,75 @@ export class TransactionsService {
       }
     }
 
-    return { currency, categoryId };
+    const payment = await this.resolvePayment(
+      tx,
+      userId,
+      draft,
+      current,
+      accounts,
+    );
+
+    return { currency, categoryId, ...payment };
+  }
+
+  /**
+   * Checks the way money moved against the account it moved through, and
+   * fills it in where only one answer makes sense (cash is always CASH).
+   *
+   * Unchanged legacy values are left alone on edit, so an old entry can still
+   * have its note fixed even if it predates these rules.
+   */
+  private async resolvePayment(
+    tx: Tx,
+    userId: string,
+    draft: TransactionDraft,
+    current: Transaction | null,
+    accounts: Account[],
+  ): Promise<{
+    paymentMethod: PaymentMethod | null;
+    paymentInstrumentId: string | null;
+  }> {
+    const accountId = paymentAccountId(draft);
+    const account = accounts.find((a) => a.id === accountId);
+    if (!account) return { paymentMethod: null, paymentInstrumentId: null };
+
+    let method = draft.paymentMethod;
+    const instrumentId = draft.paymentInstrumentId;
+
+    if (instrumentId) {
+      const instrument = await tx.paymentInstrument.findFirst({
+        where: { id: instrumentId, userId },
+      });
+      if (!instrument) throw LedgerErrors.paymentInstrumentNotFound();
+      if (instrument.accountId !== account.id)
+        throw LedgerErrors.paymentInstrumentMismatch();
+      if (
+        instrument.isArchived &&
+        instrument.id !== current?.paymentInstrumentId
+      ) {
+        throw LedgerErrors.paymentInstrumentArchived();
+      }
+      if (method && method !== instrument.method)
+        throw LedgerErrors.paymentInstrumentMismatch();
+      method = instrument.method;
+    }
+
+    const unchanged =
+      current !== null &&
+      method === current.paymentMethod &&
+      instrumentId === current.paymentInstrumentId &&
+      account.id === paymentAccountIdOf(current);
+    if (unchanged)
+      return { paymentMethod: method, paymentInstrumentId: instrumentId };
+
+    const rules = PAYMENT_RULES[account.type];
+    if (method === null) {
+      method = rules.default;
+      if (method === null && draft.type === TransactionType.EXPENSE)
+        throw LedgerErrors.paymentMethodRequired();
+    } else if (!isMethodAllowed(account.type, method)) {
+      throw LedgerErrors.paymentMethodNotAllowed(account.type, rules.allowed);
+    }
+    return { paymentMethod: method, paymentInstrumentId: instrumentId };
   }
 }

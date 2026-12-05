@@ -131,3 +131,10 @@ export function percentageOf(part: bigint, whole: bigint): number {
   if (whole <= 0n || part <= 0n) return 0;
   return Number(divideRounded(part * 10_000n, whole)) / 100;
 }
+
+/** Like percentageOf but keeps the sign of `part` (e.g. −12.5 for a 12.5% drop). */
+export function signedPercentageOf(part: bigint, whole: bigint): number {
+  if (whole <= 0n || part === 0n) return 0;
+  const pct = percentageOf(part < 0n ? -part : part, whole);
+  return part < 0n ? -pct : pct;
+}

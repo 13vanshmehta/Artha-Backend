@@ -108,6 +108,8 @@ model User {
   accounts                    Account[]
   categories                  Category[]
   transactions                Transaction[]
+  paymentInstruments          PaymentInstrument[]
+  hiddenCategories            UserHiddenCategory[]
   groupMemberships            ExpenseGroupMember[]
   createdGroups               ExpenseGroup[]               @relation("GroupCreator")
 
@@ -285,6 +287,7 @@ model ExpenseGroupMember {
 //   - Account_userId_active_name_key    UNIQUE (userId, lower(name)) WHERE NOT isArchived
 //   - Account_userId_default_key        UNIQUE (userId) WHERE isDefault
 //   - Category_userId_type_active_name_key UNIQUE (userId, type, lower(name)) WHERE custom AND NOT isArchived
+//   - PaymentInstrument_accountId_active_label_key UNIQUE (accountId, lower(label)) WHERE NOT isArchived
 //   - CHECK constraints on amounts, currency codes and per-type field shape
 // ---------------------------------------------------------------------------
 
@@ -293,6 +296,8 @@ model Account {
   userId              String      @db.Uuid
   name                String      @db.VarChar(60)
   type                AccountType
+  /// Bank or provider, e.g. "HDFC Bank" or "Amazon Pay". Display only.
+  institution         String?     @db.VarChar(60)
   currency            String      @default("INR") @db.Char(3)
   /// May be negative (e.g. a credit card that already carries a balance owed).
   openingBalanceMinor BigInt      @default(0)
@@ -301,11 +306,45 @@ model Account {
   createdAt           DateTime    @default(now()) @db.Timestamptz(3)
   updatedAt           DateTime    @updatedAt @db.Timestamptz(3)
 
-  user                 User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  outgoingTransactions Transaction[] @relation("TransactionSourceAccount")
-  incomingTransactions Transaction[] @relation("TransactionDestinationAccount")
+  user                 User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  outgoingTransactions Transaction[]       @relation("TransactionSourceAccount")
+  incomingTransactions Transaction[]       @relation("TransactionDestinationAccount")
+  paymentInstruments   PaymentInstrument[]
 
   @@index([userId, isArchived])
+}
+
+/// A user-defined way to pay from (or receive into) one account, e.g.
+/// "HDFC Debit ••4821" (DEBIT_CARD) or "GPay on HDFC" (UPI). Archived, never
+/// deleted, so old transactions keep pointing at it.
+model PaymentInstrument {
+  id         String        @id @default(uuid()) @db.Uuid
+  userId     String        @db.Uuid
+  accountId  String        @db.Uuid
+  method     PaymentMethod
+  label      String        @db.VarChar(60)
+  isArchived Boolean       @default(false)
+  createdAt  DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime      @updatedAt @db.Timestamptz(3)
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  account      Account       @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  transactions Transaction[]
+
+  @@index([userId, accountId])
+}
+
+/// A system category one user has removed from their own pickers. History
+/// and analytics still show it; un-hiding restores it.
+model UserHiddenCategory {
+  userId     String   @db.Uuid
+  categoryId String   @db.Uuid
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([userId, categoryId])
 }
 
 model Category {
@@ -324,8 +363,9 @@ model Category {
   createdAt  DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt  DateTime     @updatedAt @db.Timestamptz(3)
 
-  user         User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user         User?                @relation(fields: [userId], references: [id], onDelete: Cascade)
   transactions Transaction[]
+  hiddenBy     UserHiddenCategory[]
 
   @@index([userId, type])
 }
@@ -343,6 +383,9 @@ model Transaction {
   /// ADJUSTMENT only. INCREASE credits destinationAccountId, DECREASE debits sourceAccountId.
   adjustmentDirection  AdjustmentDirection?
   paymentMethod        PaymentMethod?
+  /// Optional user-defined instrument on the paying/receiving account; when
+  /// set, paymentMethod always equals its method.
+  paymentInstrumentId  String?              @db.Uuid
   occurredAt           DateTime             @db.Timestamptz(3)
   payee                String?              @db.VarChar(120)
   note                 String?              @db.VarChar(500)
@@ -356,14 +399,15 @@ model Transaction {
   updatedAt            DateTime             @updatedAt @db.Timestamptz(3)
   deletedAt            DateTime?            @db.Timestamptz(3)
 
-  user               User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   // NoAction (checked at end of statement) rather than Restrict so that deleting
   // a User can cascade through accounts, categories and transactions in one go.
-  category           Category?     @relation(fields: [categoryId], references: [id], onDelete: NoAction)
-  sourceAccount      Account?      @relation("TransactionSourceAccount", fields: [sourceAccountId], references: [id], onDelete: NoAction)
-  destinationAccount Account?      @relation("TransactionDestinationAccount", fields: [destinationAccountId], references: [id], onDelete: NoAction)
-  relatedTransaction Transaction?  @relation("RefundOf", fields: [relatedTransactionId], references: [id], onDelete: NoAction)
-  refunds            Transaction[] @relation("RefundOf")
+  category           Category?          @relation(fields: [categoryId], references: [id], onDelete: NoAction)
+  sourceAccount      Account?           @relation("TransactionSourceAccount", fields: [sourceAccountId], references: [id], onDelete: NoAction)
+  destinationAccount Account?           @relation("TransactionDestinationAccount", fields: [destinationAccountId], references: [id], onDelete: NoAction)
+  paymentInstrument  PaymentInstrument? @relation(fields: [paymentInstrumentId], references: [id], onDelete: NoAction)
+  relatedTransaction Transaction?       @relation("RefundOf", fields: [relatedTransactionId], references: [id], onDelete: NoAction)
+  refunds            Transaction[]      @relation("RefundOf")
 
   /// Idempotency: one financial record per client-generated id per user.
   @@unique([userId, clientTransactionId])
@@ -378,4 +422,6 @@ model Transaction {
   @@index([userId, destinationAccountId, occurredAt])
   /// Refund-total lookups for an expense.
   @@index([relatedTransactionId])
+  /// Instrument filter and archive checks.
+  @@index([paymentInstrumentId])
 }

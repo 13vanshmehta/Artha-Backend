@@ -22,7 +22,11 @@ import {
   VerificationOtpEmailData,
   WelcomeEmailData,
 } from './email.types';
-import { escapeHtml, formatEmailCurrency, formatEmailDate } from './email.utils';
+import {
+  escapeHtml,
+  formatEmailCurrency,
+  formatEmailDate,
+} from './email.utils';
 
 export function renderWelcomeTemplate(
   data: WelcomeEmailData,
@@ -502,10 +506,7 @@ export function renderExpenseAddedTemplate(
   ];
 
   const contentHtml = `
-    ${renderEmailHeading(
-      'New Group Expense',
-      `Recorded in ${data.groupName}`,
-    )}
+    ${renderEmailHeading('New Group Expense', `Recorded in ${data.groupName}`)}
     <p style="margin: 0 0 16px 0;">
       Hi ${escapeHtml(data.recipientName)},
     </p>

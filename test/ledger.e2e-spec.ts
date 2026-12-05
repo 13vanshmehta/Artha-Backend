@@ -122,6 +122,12 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
       .post('/transactions', {
         clientTransactionId: randomUUID(),
         occurredAt: new Date().toISOString(),
+        // EXPENSE and INCOME need a payee; tests that check that rule pass
+        // `payee` explicitly (null or a value) to opt out of this default.
+        ...((body.type === 'EXPENSE' || body.type === 'INCOME') &&
+        !('payee' in body)
+          ? { payee: 'E2E payee' }
+          : {}),
         ...body,
       })
       .expect(status);
@@ -236,7 +242,18 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
       const expense = data(
         await call(a).get('/categories?type=EXPENSE').expect(200),
       ).categories;
-      expect(expense.length).toBeGreaterThanOrEqual(14);
+      // Broad defaults only, no catch-all "Other": users add their own on top.
+      expect(
+        expense.map((c: { systemKey: string }) => c.systemKey).sort(),
+      ).toEqual([
+        'expense.bills_utilities',
+        'expense.food_dining',
+        'expense.shopping',
+        'expense.transport',
+      ]);
+      expect(expense.every((c: { isCustom: boolean }) => !c.isCustom)).toBe(
+        true,
+      );
       expect(expense.every((c: { type: string }) => c.type === 'EXPENSE')).toBe(
         true,
       );
@@ -250,10 +267,19 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
           })
           .expect(201),
       ).category;
-      expect(pet.isSystem).toBe(false);
+      expect(pet).toMatchObject({ isSystem: false, isCustom: true });
+
+      // No catch-all "Other" category, built-in or custom.
+      expect(
+        (
+          await call(a)
+            .post('/categories', { name: ' others ', type: 'INCOME' })
+            .expect(400)
+        ).body.errorCode,
+      ).toBe('CATEGORY_NAME_TOO_VAGUE');
 
       const shadow = await call(a)
-        .post('/categories', { name: 'groceries', type: 'EXPENSE' })
+        .post('/categories', { name: 'shopping', type: 'EXPENSE' })
         .expect(409);
       expect(data(shadow).errorCode).toBe('CATEGORY_NAME_TAKEN');
       // Same name, other type is fine.
@@ -544,7 +570,7 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
     it('REFUND requires a destination account and validates the refunded expense', async () => {
       expect(
         shapeError(await txn(u, { type: 'REFUND', amountMinor: '100' }, 400)),
-      ).toEqual(['destinationAccountId']);
+      ).toEqual(['destinationAccountId', 'relatedTransactionId']);
       expect(
         shapeError(
           await txn(
@@ -558,7 +584,7 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
             400,
           ),
         ),
-      ).toEqual(['sourceAccountId']);
+      ).toEqual(['relatedTransactionId', 'sourceAccountId']);
       const income = (
         await txn(u, {
           type: 'INCOME',
@@ -581,12 +607,66 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
           )
         ).errorCode,
       ).toBe('INVALID_RELATED_TRANSACTION');
-      // A standalone refund (no linked expense) is allowed.
-      await txn(u, {
-        type: 'REFUND',
-        amountMinor: '100',
-        destinationAccountId: cash,
+      // A refund always names the expense it refunds...
+      const spent = (
+        await txn(u, {
+          type: 'EXPENSE',
+          amountMinor: '500',
+          categoryId: (await systemCategory(u, 'expense.shopping')),
+          sourceAccountId: cash,
+          occurredAt: '2026-11-20T10:00:00.000Z',
+        })
+      ).transaction;
+      // ...and cannot be dated before it.
+      expect(
+        (
+          await txn(
+            u,
+            {
+              type: 'REFUND',
+              amountMinor: '100',
+              destinationAccountId: cash,
+              relatedTransactionId: spent.id,
+              occurredAt: '2026-11-19T10:00:00.000Z',
+            },
+            422,
+          )
+        ).errorCode,
+      ).toBe('REFUND_BEFORE_EXPENSE');
+      const refund = (
+        await txn(u, {
+          type: 'REFUND',
+          amountMinor: '200',
+          destinationAccountId: cash,
+          relatedTransactionId: spent.id,
+          occurredAt: '2026-11-23T10:00:00.000Z',
+        })
+      ).transaction;
+      // The refund says what it was for; the expense says how much came back.
+      expect(refund.refundOf).toMatchObject({
+        id: spent.id,
+        payee: 'E2E payee',
+        amountMinor: '500',
+        isDeleted: false,
       });
+      const expense = data(
+        await call(u).get(`/transactions/${spent.id}`).expect(200),
+      ).transaction;
+      expect(expense).toMatchObject({
+        refundedMinor: '200',
+        refundableMinor: '300',
+        refundOf: null,
+      });
+      // The expense cannot be moved to after its refund.
+      expect(
+        (
+          await call(u)
+            .patch(`/transactions/${spent.id}`, {
+              occurredAt: '2026-11-25T10:00:00.000Z',
+            })
+            .expect(422)
+        ).body.errorCode,
+      ).toBe('REFUND_BEFORE_EXPENSE');
     });
 
     it('ADJUSTMENT requires an account, an explicit direction and a reason', async () => {
@@ -736,6 +816,7 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
           amountMinor: '100',
           sourceAccountId: bank,
           categoryId: pet,
+          paymentMethod: 'UPI',
         })
       ).transaction;
       await call(u).delete(`/accounts/${bank}`).expect(200);
@@ -750,6 +831,7 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
               amountMinor: '100',
               sourceAccountId: bank,
               categoryId: food,
+              paymentMethod: 'UPI',
             },
             400,
           )
@@ -790,24 +872,35 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
           sourceAccountId: cash,
           categoryId: food,
           payee: 'Cafe',
-          paymentMethod: 'UPI',
+          note: 'flat white',
         })
       ).transaction;
+      expect(t.paymentMethod).toBe('CASH');
       await call(u)
         .patch(`/transactions/${t.id}`, { type: 'INCOME' })
         .expect(400);
+      // The payee of an expense is mandatory, so it cannot be cleared.
+      expect(
+        (
+          await call(u)
+            .patch(`/transactions/${t.id}`, { payee: null })
+            .expect(400)
+        ).body.errorCode,
+      ).toBe('PAYEE_REQUIRED');
       const cleared = data(
         await call(u)
           .patch(`/transactions/${t.id}`, {
-            payee: null,
+            note: null,
             paymentMethod: null,
             amountMinor: '250',
           })
           .expect(200),
       ).transaction;
       expect(cleared).toMatchObject({
-        payee: null,
-        paymentMethod: null,
+        payee: 'Cafe',
+        note: null,
+        // Cleared on a cash account → back to the only valid method.
+        paymentMethod: 'CASH',
         amountMinor: '250',
       });
       expect(
@@ -920,7 +1013,7 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
       expect(home.recentTransactions).toHaveLength(5);
     });
 
-    it('caps refunds at the original expense, even when submitted concurrently', async () => {
+    it('accepts partial and over-refunds, tracking the total, and keeps the expense while refunds exist', async () => {
       const u = await createUser('refund');
       const cash = await defaultAccountId(u);
       const food = await systemCategory(u, 'expense.food_dining');
@@ -945,23 +1038,20 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
           }),
         ),
       );
-      expect(attempts.map((r) => r.status).sort((x, y) => x - y)).toEqual([
-        201, 201, 422,
-      ]);
-      const rejected = attempts.find((r) => r.status === 422)!;
-      expect(rejected.body.errorCode).toBe('REFUND_EXCEEDS_ORIGINAL');
-      expect(rejected.body.details).toEqual({
-        remainingRefundableMinor: '200',
+      // 3 × 400 on a 1000 expense: getting back more than was paid is allowed.
+      expect(attempts.map((r) => r.status)).toEqual([201, 201, 201]);
+      const after = data(
+        await call(u).get(`/transactions/${exp.id}`).expect(200),
+      ).transaction;
+      expect(after).toMatchObject({
+        refundedMinor: '1200',
+        refundableMinor: '0',
       });
 
-      // Cannot shrink the expense below what was refunded, nor delete it while refunds exist.
-      expect(
-        (
-          await call(u)
-            .patch(`/transactions/${exp.id}`, { amountMinor: '700' })
-            .expect(422)
-        ).body.errorCode,
-      ).toBe('AMOUNT_BELOW_REFUNDED');
+      // The expense can still be edited, but not deleted while refunds exist.
+      await call(u)
+        .patch(`/transactions/${exp.id}`, { amountMinor: '700' })
+        .expect(200);
       expect(
         (await call(u).delete(`/transactions/${exp.id}`).expect(409)).body
           .errorCode,
@@ -1152,7 +1242,7 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
       const cash = await defaultAccountId(u);
       const bank = await createAccount(u, 'SBI');
       const food = await systemCategory(u, 'expense.food_dining');
-      const fuel = await systemCategory(u, 'expense.fuel');
+      const fuel = await systemCategory(u, 'expense.transport');
       const salary = await systemCategory(u, 'income.salary');
 
       await txn(u, {
@@ -1378,6 +1468,516 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
       expect(
         data(await call(u).get('/transactions/recent').expect(200)).timezone,
       ).toBe('Europe/London');
+    });
+  });
+
+  // ------------------------------------------------------------------ accounts, payment methods, payees
+
+  describe('accounts, payment methods and payees', () => {
+    it('stores institutions, returns the opening balance on create, and treats isDefault:false sanely', async () => {
+      const u = await createUser('acct');
+      const cash = await defaultAccountId(u);
+      const created = data(
+        await call(u)
+          .post('/accounts', {
+            name: 'HDFC Savings',
+            type: 'BANK',
+            institution: '  HDFC Bank ',
+            openingBalanceMinor: '250000',
+          })
+          .expect(201),
+      ).account;
+      expect(created).toMatchObject({
+        institution: 'HDFC Bank',
+        openingBalanceMinor: '250000',
+        currentBalanceMinor: '250000',
+        paymentMethods: {
+          allowed: ['UPI', 'DEBIT_CARD', 'BANK_TRANSFER', 'OTHER'],
+          default: null,
+          supportsInstruments: true,
+        },
+        paymentInstruments: [],
+      });
+
+      // A whole-form edit that sends isDefault:false on a non-default account is fine.
+      await call(u)
+        .patch(`/accounts/${created.id}`, { isDefault: false, name: 'HDFC' })
+        .expect(200);
+      // The default can only move by making another account default.
+      const unset = await call(u)
+        .patch(`/accounts/${cash}`, { isDefault: false })
+        .expect(400);
+      expect(unset.body.errorCode).toBe('DEFAULT_ACCOUNT_REQUIRED');
+      expect(
+        data(
+          await call(u)
+            .patch(`/accounts/${created.id}`, { institution: null })
+            .expect(200),
+        ).account.institution,
+      ).toBeNull();
+    });
+
+    it('fills in or enforces the payment method from the account type', async () => {
+      const u = await createUser('rails');
+      const cash = await defaultAccountId(u);
+      const bank = await createAccount(u, 'Bank');
+      const wallet = await createAccount(u, 'Amazon Pay', {
+        type: 'WALLET',
+        institution: 'Amazon Pay',
+      });
+      const food = await systemCategory(u, 'expense.food_dining');
+      const salary = await systemCategory(u, 'income.salary');
+      const base = { type: 'EXPENSE', amountMinor: '100', categoryId: food };
+
+      // Cash and wallet need no choice.
+      expect(
+        (await txn(u, { ...base, sourceAccountId: cash })).transaction
+          .paymentMethod,
+      ).toBe('CASH');
+      expect(
+        (await txn(u, { ...base, sourceAccountId: wallet })).transaction
+          .paymentMethod,
+      ).toBe('WALLET');
+      // UPI from a cash box makes no sense.
+      const upiCash = await txn(
+        u,
+        { ...base, sourceAccountId: cash, paymentMethod: 'UPI' },
+        400,
+      );
+      expect(upiCash.errorCode).toBe('PAYMENT_METHOD_NOT_ALLOWED');
+      // A bank account must say how.
+      expect(
+        (await txn(u, { ...base, sourceAccountId: bank }, 400)).errorCode,
+      ).toBe('PAYMENT_METHOD_REQUIRED');
+      expect(
+        (
+          await txn(u, {
+            ...base,
+            sourceAccountId: bank,
+            paymentMethod: 'DEBIT_CARD',
+          })
+        ).transaction.paymentMethod,
+      ).toBe('DEBIT_CARD');
+      expect(
+        (
+          await txn(
+            u,
+            { ...base, sourceAccountId: bank, paymentMethod: 'CREDIT_CARD' },
+            400,
+          )
+        ).errorCode,
+      ).toBe('PAYMENT_METHOD_NOT_ALLOWED');
+      // Income into a bank may leave the method out.
+      expect(
+        (
+          await txn(u, {
+            type: 'INCOME',
+            amountMinor: '5000',
+            destinationAccountId: bank,
+            categoryId: salary,
+          })
+        ).transaction.paymentMethod,
+      ).toBeNull();
+
+      // Moving a cash expense to the bank without choosing a method asks for one.
+      const moved = (await txn(u, { ...base, sourceAccountId: cash }))
+        .transaction;
+      expect(
+        (
+          await call(u)
+            .patch(`/transactions/${moved.id}`, { sourceAccountId: bank })
+            .expect(400)
+        ).body.errorCode,
+      ).toBe('PAYMENT_METHOD_REQUIRED');
+      expect(
+        data(
+          await call(u)
+            .patch(`/transactions/${moved.id}`, {
+              sourceAccountId: bank,
+              paymentMethod: 'UPI',
+            })
+            .expect(200),
+        ).transaction.paymentMethod,
+      ).toBe('UPI');
+    });
+
+    it('requires who was paid / who paid, and never guesses a category from an unknown name', async () => {
+      const u = await createUser('payee');
+      const cash = await defaultAccountId(u);
+      const food = await systemCategory(u, 'expense.food_dining');
+      const salary = await systemCategory(u, 'income.salary');
+
+      for (const body of [
+        { type: 'EXPENSE', sourceAccountId: cash, categoryId: food },
+        { type: 'INCOME', destinationAccountId: cash, categoryId: salary },
+      ]) {
+        const res = await txn(
+          u,
+          { ...body, amountMinor: '100', payee: '   ' },
+          400,
+        );
+        expect(res.errorCode).toBe('PAYEE_REQUIRED');
+      }
+      // A transfer needs no payee.
+      const other = await createAccount(u, 'Bank');
+      await txn(u, {
+        type: 'TRANSFER',
+        amountMinor: '100',
+        sourceAccountId: cash,
+        destinationAccountId: other,
+      });
+
+      // Category by name: exact (case-insensitive) match only.
+      expect(
+        (
+          await txn(u, {
+            type: 'EXPENSE',
+            amountMinor: '100',
+            sourceAccountId: cash,
+            category: 'food & dining',
+            payee: undefined, // opt out of the helper default; test the alias
+            merchant: 'Cafe',
+          })
+        ).transaction,
+      ).toMatchObject({ categoryId: food, payee: 'Cafe' });
+      expect(
+        (
+          await txn(
+            u,
+            {
+              type: 'EXPENSE',
+              amountMinor: '100',
+              sourceAccountId: cash,
+              category: 'Space Travel',
+            },
+            404,
+          )
+        ).errorCode,
+      ).toBe('CATEGORY_NOT_FOUND');
+    });
+
+    it('validates legacy aliases as strictly as the fields they stand for', async () => {
+      const u = await createUser('alias');
+      const cash = await defaultAccountId(u);
+      const food = await systemCategory(u, 'expense.food_dining');
+      const base = {
+        type: 'EXPENSE',
+        sourceAccountId: cash,
+        categoryId: food,
+      };
+      for (const bad of [
+        { amount: 'abc' },
+        { amount: 10.123 },
+        { amount: -5 },
+        { amountMinor: '100', merchant: 'x'.repeat(121) },
+        { amountMinor: '100', notes: 'x'.repeat(501) },
+        { amountMinor: '100', incurredAt: 'yesterday' },
+        { amountMinor: '100', adjustmentDirection: 'SIDEWAYS' },
+      ]) {
+        const res = await txn(u, { ...base, ...bad }, 400);
+        expect(res.errorCode).toBe('VALIDATION_ERROR');
+      }
+      expect(
+        (await txn(u, { ...base, amount: 499.5 })).transaction.amountMinor,
+      ).toBe('49950');
+      // Canonical field wins over its alias.
+      expect(
+        (
+          await txn(u, {
+            ...base,
+            amountMinor: '100',
+            payee: 'Real',
+            merchant: 'Alias',
+          })
+        ).transaction.payee,
+      ).toBe('Real');
+    });
+
+    it('manages payment instruments per account and records them on entries', async () => {
+      const u = await createUser('instr');
+      const other = await createUser('instr-other');
+      const cash = await defaultAccountId(u);
+      const bank = await createAccount(u, 'HDFC');
+      const bank2 = await createAccount(u, 'SBI');
+      const food = await systemCategory(u, 'expense.food_dining');
+      const add = (accountId: string, body: object, status = 201) =>
+        call(u)
+          .post(`/accounts/${accountId}/payment-instruments`, body)
+          .expect(status);
+
+      const card = data(
+        await add(bank, { method: 'DEBIT_CARD', label: 'HDFC Debit ••4821' }),
+      ).paymentInstrument;
+      const upi = data(
+        await add(bank, { method: 'UPI', label: 'GPay' }),
+      ).paymentInstrument;
+      expect(
+        data(await add(cash, { method: 'CASH', label: 'Wallet' }, 400))
+          .errorCode,
+      ).toBe('INSTRUMENTS_NOT_SUPPORTED');
+      expect(
+        data(await add(bank, { method: 'CREDIT_CARD', label: 'x' }, 400))
+          .errorCode,
+      ).toBe('PAYMENT_METHOD_NOT_ALLOWED');
+      expect(
+        data(await add(bank, { method: 'UPI', label: 'gpay' }, 409)).errorCode,
+      ).toBe('PAYMENT_INSTRUMENT_NAME_TAKEN');
+
+      const account = data(
+        await call(u).get(`/accounts/${bank}`).expect(200),
+      ).account;
+      expect(
+        account.paymentInstruments.map((i: { label: string }) => i.label),
+      ).toEqual(['HDFC Debit ••4821', 'GPay']);
+
+      // Using an instrument sets the method.
+      const paid = (
+        await txn(u, {
+          type: 'EXPENSE',
+          amountMinor: '100',
+          sourceAccountId: bank,
+          categoryId: food,
+          paymentInstrumentId: card.id,
+        })
+      ).transaction;
+      expect(paid).toMatchObject({
+        paymentMethod: 'DEBIT_CARD',
+        paymentInstrumentId: card.id,
+        paymentInstrument: { label: 'HDFC Debit ••4821' },
+      });
+      // ...but must belong to the paying account and agree with paymentMethod.
+      for (const [body, code] of [
+        [
+          { sourceAccountId: bank2, paymentInstrumentId: card.id },
+          'PAYMENT_INSTRUMENT_MISMATCH',
+        ],
+        [
+          {
+            sourceAccountId: bank,
+            paymentInstrumentId: card.id,
+            paymentMethod: 'UPI',
+          },
+          'PAYMENT_INSTRUMENT_MISMATCH',
+        ],
+      ] as const) {
+        expect(
+          (
+            await txn(
+              u,
+              {
+                type: 'EXPENSE',
+                amountMinor: '100',
+                categoryId: food,
+                ...body,
+              },
+              400,
+            )
+          ).errorCode,
+        ).toBe(code);
+      }
+      // Another user's instrument does not exist for you.
+      const otherBank = await createAccount(other, 'Theirs');
+      const theirs = data(
+        await call(other)
+          .post(`/accounts/${otherBank}/payment-instruments`, {
+            method: 'UPI',
+            label: 'Theirs',
+          })
+          .expect(201),
+      ).paymentInstrument;
+      expect(
+        (
+          await txn(
+            u,
+            {
+              type: 'EXPENSE',
+              amountMinor: '100',
+              sourceAccountId: bank,
+              categoryId: food,
+              paymentInstrumentId: theirs.id,
+            },
+            404,
+          )
+        ).errorCode,
+      ).toBe('PAYMENT_INSTRUMENT_NOT_FOUND');
+      await call(other)
+        .delete(`/accounts/${bank}/payment-instruments/${card.id}`)
+        .expect(404);
+
+      // Filter history by instrument, and by the single-value aliases.
+      const byCard = data(
+        await call(u)
+          .get(`/transactions?paymentInstrumentIds=${card.id}`)
+          .expect(200),
+      ).items;
+      expect(byCard.map((t: { id: string }) => t.id)).toEqual([paid.id]);
+      expect(
+        data(
+          await call(u)
+            .get(
+              `/transactions?sourceAccountId=${bank}&paymentMethod=DEBIT_CARD`,
+            )
+            .expect(200),
+        ).items,
+      ).toHaveLength(1);
+
+      // A bank with cards cannot silently become a cash box.
+      expect(
+        (await call(u).patch(`/accounts/${bank}`, { type: 'CASH' }).expect(400))
+          .body.errorCode,
+      ).toBe('PAYMENT_METHOD_NOT_ALLOWED');
+
+      // Removed instruments stay on history but cannot be used again.
+      await call(u)
+        .delete(`/accounts/${bank}/payment-instruments/${upi.id}`)
+        .expect(200);
+      expect(
+        (
+          await txn(
+            u,
+            {
+              type: 'EXPENSE',
+              amountMinor: '100',
+              sourceAccountId: bank,
+              categoryId: food,
+              paymentInstrumentId: upi.id,
+            },
+            400,
+          )
+        ).errorCode,
+      ).toBe('PAYMENT_INSTRUMENT_ARCHIVED');
+    });
+
+    it('lets each user hide built-in categories without touching history or other users', async () => {
+      const u = await createUser('hide');
+      const v = await createUser('hide-other');
+      const cash = await defaultAccountId(u);
+      const shopping = await systemCategory(u, 'expense.shopping');
+      const t = (
+        await txn(u, {
+          type: 'EXPENSE',
+          amountMinor: '100',
+          sourceAccountId: cash,
+          categoryId: shopping,
+        })
+      ).transaction;
+
+      const hidden = data(
+        await call(u).delete(`/categories/${shopping}`).expect(200),
+      ).category;
+      expect(hidden).toMatchObject({ isHidden: true, isArchived: true });
+      const names = async (user: TestUser) =>
+        data(await call(user).get('/categories').expect(200)).categories.map(
+          (c: { id: string }) => c.id,
+        );
+      expect(await names(u)).not.toContain(shopping);
+      expect(await names(v)).toContain(shopping);
+      expect(
+        (
+          await txn(
+            u,
+            {
+              type: 'EXPENSE',
+              amountMinor: '100',
+              sourceAccountId: cash,
+              categoryId: shopping,
+            },
+            400,
+          )
+        ).errorCode,
+      ).toBe('CATEGORY_ARCHIVED');
+      // History stays editable, and a custom category may now take the name.
+      await call(u)
+        .patch(`/transactions/${t.id}`, { note: 'kept' })
+        .expect(200);
+      await call(u)
+        .post('/categories', { name: 'Shopping', type: 'EXPENSE' })
+        .expect(201);
+
+      // Built-ins still cannot be renamed, but can be shown again.
+      await call(u)
+        .patch(`/categories/${shopping}`, { isArchived: false, name: 'X' })
+        .expect(409);
+      expect(
+        data(
+          await call(u)
+            .patch(`/categories/${shopping}`, { isArchived: false })
+            .expect(200),
+        ).category.isHidden,
+      ).toBe(false);
+    });
+
+    it('gives the overview balances by type, net worth, pace, comparison and top payees', async () => {
+      const u = await createUser('overview');
+      const cash = await defaultAccountId(u);
+      const bank = await createAccount(u, 'Bank', {
+        openingBalanceMinor: '100000',
+      });
+      const card = await createAccount(u, 'Card', {
+        type: 'CREDIT_CARD',
+        openingBalanceMinor: '-30000',
+      });
+      const food = await systemCategory(u, 'expense.food_dining');
+      const salary = await systemCategory(u, 'income.salary');
+      await txn(u, {
+        type: 'INCOME',
+        amountMinor: '200000',
+        destinationAccountId: bank,
+        categoryId: salary,
+        payee: 'Employer',
+      });
+      for (const [payee, amount] of [
+        ['Swiggy', '3000'],
+        ['Swiggy', '2000'],
+        ['Metro', '1000'],
+      ]) {
+        await txn(u, {
+          type: 'EXPENSE',
+          amountMinor: amount,
+          sourceAccountId: card,
+          categoryId: food,
+          payee,
+        });
+      }
+      await txn(u, {
+        type: 'TRANSFER',
+        amountMinor: '5000',
+        sourceAccountId: bank,
+        destinationAccountId: cash,
+      });
+
+      const home = data(await call(u).get('/home').expect(200));
+      expect(home.balances).toEqual({
+        totalMinor: '264000',
+        assetsMinor: '300000',
+        liabilitiesMinor: '36000',
+        byType: [
+          { type: 'BANK', balanceMinor: '295000', accountCount: 1 },
+          { type: 'CASH', balanceMinor: '5000', accountCount: 1 },
+          { type: 'CREDIT_CARD', balanceMinor: '-36000', accountCount: 1 },
+        ],
+      });
+      expect(home.totalBalanceMinor).toBe('264000');
+      expect(home.month).toMatchObject({
+        incomeMinor: '200000',
+        netSpendingMinor: '6000',
+        transferVolumeMinor: '5000',
+        savingsRatePercent: 97,
+        transactionCount: 5,
+      });
+      expect(home.topPayees).toEqual([
+        { payee: 'Swiggy', expenseMinor: '5000', transactionCount: 2 },
+        { payee: 'Metro', expenseMinor: '1000', transactionCount: 1 },
+      ]);
+      expect(home.todaySpending.transactionCount).toBe(5);
+      expect(home.pace.daysElapsed).toBeGreaterThanOrEqual(1);
+      expect(BigInt(home.pace.projectedMonthSpendMinor)).toBeGreaterThanOrEqual(
+        6000n,
+      );
+      expect(home.lastMonthToDate).toMatchObject({
+        netSpendingMinor: '0',
+        spendingChangePercent: null,
+      });
     });
   });
 });

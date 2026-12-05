@@ -1,19 +1,26 @@
 import { Injectable } from '@nestjs/common';
-import { AdjustmentDirection, TransactionType } from '@prisma/client';
+import {
+  AccountType,
+  AdjustmentDirection,
+  TransactionType,
+} from '@prisma/client';
 import {
   divideRounded,
   minorToString,
   percentageOf,
+  signedPercentageOf,
 } from '../../common/money/money';
 import {
   addDays,
   addMonths,
   compareLocalDates,
   daysBetween,
+  endOfMonth,
   formatLocalDate,
   LocalDate,
   startOfIsoWeek,
   startOfMonth,
+  toUtcRange,
 } from '../../common/time/local-calendar';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AccountsService, AccountView } from '../accounts/accounts.service';
@@ -30,6 +37,14 @@ const MAX_SUMMARY_DAYS = 1100;
 const MAX_BUCKETS: Record<GroupBy, number> = { DAY: 366, WEEK: 160, MONTH: 40 };
 const HOME_TOP_CATEGORIES = 5;
 const HOME_RECENT = 5;
+const HOME_TOP_PAYEES = 3;
+const ACCOUNT_TYPE_ORDER: AccountType[] = [
+  AccountType.BANK,
+  AccountType.CASH,
+  AccountType.WALLET,
+  AccountType.CREDIT_CARD,
+  AccountType.OTHER,
+];
 
 /** Raw sums for one window. Transfers never enter income/expense/flow. */
 interface FlowTotals {
@@ -217,26 +232,81 @@ export class AnalyticsService {
       now,
     });
 
-    const [monthTotals, todayTotals, monthCategories, recentRows, accounts] =
-      await Promise.all([
-        this.totals(userId, currency, month),
-        this.totals(userId, currency, today),
-        this.byCategory(userId, currency, month),
-        this.prisma.transaction.findMany({
-          where: { userId, deletedAt: null },
-          orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
-          take: HOME_RECENT,
-          include: TRANSACTION_INCLUDE,
-        }),
-        this.accounts.list(userId, false),
-      ]);
+    // Same stretch of last month (1st … today's day number, clamped to the
+    // month's length), so "vs last month" compares like with like.
+    const lastMonthStart = addMonths(month.from, -1);
+    const lastMonthEnd = endOfMonth(lastMonthStart);
+    const lastMonthSameDay = {
+      ...lastMonthStart,
+      day: Math.min(month.today.day, lastMonthEnd.day),
+    };
+    const lastMonthToDate: ResolvedRange = {
+      timezone,
+      today: month.today,
+      from: lastMonthStart,
+      to: lastMonthSameDay,
+      ...toUtcRange({ from: lastMonthStart, to: lastMonthSameDay }, timezone),
+    };
+
+    const [
+      monthTotals,
+      todayTotals,
+      lastMonthTotals,
+      monthCategories,
+      topPayeeRows,
+      recentRows,
+      accounts,
+    ] = await Promise.all([
+      this.totals(userId, currency, month),
+      this.totals(userId, currency, today),
+      this.totals(userId, currency, lastMonthToDate),
+      this.byCategory(userId, currency, month),
+      this.prisma.transaction.groupBy({
+        by: ['payee'],
+        where: {
+          ...this.baseWhere(userId, currency, month),
+          type: TransactionType.EXPENSE,
+          payee: { not: null },
+        },
+        _sum: { amountMinor: true },
+        _count: { _all: true },
+        orderBy: { _sum: { amountMinor: 'desc' } },
+        take: HOME_TOP_PAYEES,
+      }),
+      this.prisma.transaction.findMany({
+        where: { userId, deletedAt: null },
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+        take: HOME_RECENT,
+        include: TRANSACTION_INCLUDE,
+      }),
+      this.accounts.list(userId, false),
+    ]);
 
     const inCurrency = accounts.filter((a) => a.currency === currency);
-    const totalBalance = inCurrency.reduce(
-      (sum, a) => sum + BigInt(a.currentBalanceMinor),
-      0n,
-    );
+    let totalBalance = 0n;
+    let assets = 0n;
+    let liabilities = 0n;
+    const byType = new Map<AccountType, { balance: bigint; count: number }>();
+    for (const a of inCurrency) {
+      const balance = BigInt(a.currentBalanceMinor);
+      totalBalance += balance;
+      if (balance >= 0n) assets += balance;
+      else liabilities -= balance;
+      const entry = byType.get(a.type) ?? { balance: 0n, count: 0 };
+      entry.balance += balance;
+      entry.count += 1;
+      byType.set(a.type, entry);
+    }
+
     const m = totalsView(monthTotals);
+    const monthNetSpending = monthTotals.expense - monthTotals.refunds;
+    const lastNetSpending = lastMonthTotals.expense - lastMonthTotals.refunds;
+    const daysElapsed = daysBetween(month.from, month.today) + 1;
+    const daysInMonth = daysBetween(month.from, month.to) + 1;
+    const avgDaily = divideRounded(
+      monthNetSpending > 0n ? monthNetSpending : 0n,
+      BigInt(daysElapsed),
+    );
 
     return {
       timezone,
@@ -249,6 +319,40 @@ export class AnalyticsService {
         refundsMinor: m.refundsMinor,
         netSpendingMinor: m.netSpendingMinor,
         netFlowMinor: m.netFlowMinor,
+        transferVolumeMinor: m.transferVolumeMinor,
+        transactionCount: m.transactionCount,
+        /** Share of income kept (net flow ÷ income), or null with no income. */
+        savingsRatePercent:
+          monthTotals.income > 0n
+            ? signedPercentageOf(
+                monthTotals.income + monthTotals.refunds - monthTotals.expense,
+                monthTotals.income,
+              )
+            : null,
+      },
+      /** Spending pace for the month so far. */
+      pace: {
+        daysElapsed,
+        daysInMonth,
+        averageDailySpendMinor: minorToString(avgDaily),
+        projectedMonthSpendMinor: minorToString(
+          (monthNetSpending > 0n ? monthNetSpending : 0n) +
+            avgDaily * BigInt(daysInMonth - daysElapsed),
+        ),
+      },
+      /** The same days of last month, for a like-for-like comparison. */
+      lastMonthToDate: {
+        ...this.rangeView(lastMonthToDate),
+        incomeMinor: minorToString(lastMonthTotals.income),
+        netSpendingMinor: minorToString(lastNetSpending),
+        /** % change in net spending vs last month to date; null if last month had none. */
+        spendingChangePercent:
+          lastNetSpending > 0n
+            ? signedPercentageOf(
+                monthNetSpending - lastNetSpending,
+                lastNetSpending,
+              )
+            : null,
       },
       todaySpending: {
         expenseMinor: minorToString(todayTotals.expense),
@@ -256,13 +360,33 @@ export class AnalyticsService {
         netSpendingMinor: minorToString(
           todayTotals.expense - todayTotals.refunds,
         ),
+        transactionCount: todayTotals.count,
       },
       topExpenseCategories: monthCategories.items.slice(0, HOME_TOP_CATEGORIES),
+      /** Where the money went this month, by who was paid. */
+      topPayees: topPayeeRows.map((r) => ({
+        payee: r.payee as string,
+        expenseMinor: minorToString(r._sum.amountMinor ?? 0n),
+        transactionCount: r._count._all,
+      })),
       recentTransactions: recentRows.map(
         serializeTransaction,
       ) as TransactionView[],
       accounts: accounts as AccountView[],
       totalBalanceMinor: minorToString(totalBalance),
+      /** Net worth across accounts in this currency. */
+      balances: {
+        totalMinor: minorToString(totalBalance),
+        /** Sum of accounts with money in them. */
+        assetsMinor: minorToString(assets),
+        /** Sum owed on accounts below zero (e.g. credit cards). */
+        liabilitiesMinor: minorToString(liabilities),
+        byType: ACCOUNT_TYPE_ORDER.filter((t) => byType.has(t)).map((t) => ({
+          type: t,
+          balanceMinor: minorToString(byType.get(t)!.balance),
+          accountCount: byType.get(t)!.count,
+        })),
+      },
     };
   }
 

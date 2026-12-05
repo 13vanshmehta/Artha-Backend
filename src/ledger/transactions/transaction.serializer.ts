@@ -2,6 +2,7 @@ import {
   Account,
   AdjustmentDirection,
   Category,
+  PaymentInstrument,
   PaymentMethod,
   Prisma,
   Transaction,
@@ -15,13 +16,53 @@ export const TRANSACTION_INCLUDE = {
   category: true,
   sourceAccount: true,
   destinationAccount: true,
+  paymentInstrument: true,
+  // REFUND: the expense it refunds, so clients can say "Refund for Amazon, 1 Dec".
+  relatedTransaction: {
+    select: {
+      id: true,
+      payee: true,
+      amountMinor: true,
+      occurredAt: true,
+      deletedAt: true,
+    },
+  },
+  // EXPENSE: live refunds against it, to show how much came back.
+  refunds: {
+    where: { deletedAt: null, type: TransactionType.REFUND },
+    select: { amountMinor: true },
+  },
 } satisfies Prisma.TransactionInclude;
 
 export type TransactionWithRelations = Transaction & {
   category: Category | null;
   sourceAccount: Account | null;
   destinationAccount: Account | null;
+  paymentInstrument: PaymentInstrument | null;
+  relatedTransaction?: {
+    id: string;
+    payee: string | null;
+    amountMinor: bigint;
+    occurredAt: Date;
+    deletedAt: Date | null;
+  } | null;
+  refunds?: { amountMinor: bigint }[];
 };
+
+interface RefundOfRef {
+  id: string;
+  payee: string | null;
+  amountMinor: string;
+  occurredAt: string;
+  isDeleted: boolean;
+}
+
+interface PaymentInstrumentRef {
+  id: string;
+  label: string;
+  method: PaymentMethod;
+  isArchived: boolean;
+}
 
 interface AccountRef {
   id: string;
@@ -56,9 +97,19 @@ export interface TransactionView {
   accountId: string | null;
   direction: AdjustmentDirection | null;
   paymentMethod: PaymentMethod | null;
+  paymentInstrumentId: string | null;
+  paymentInstrument: PaymentInstrumentRef | null;
   payee: string | null;
   note: string | null;
   relatedTransactionId: string | null;
+  /** REFUND only: the expense this refund is for. */
+  refundOf: RefundOfRef | null;
+  /**
+   * EXPENSE only: total refunded so far, and the part not yet refunded
+   * (floored at 0). Informational: refunds are not capped at the expense.
+   */
+  refundedMinor: string | null;
+  refundableMinor: string | null;
   source: TransactionSource;
   clientTransactionId: string;
   createdAt: string;
@@ -68,6 +119,20 @@ export interface TransactionView {
 
 const accountRef = (a: Account | null): AccountRef | null =>
   a ? { id: a.id, name: a.name, type: a.type, isArchived: a.isArchived } : null;
+
+function expenseRefundTotals(
+  t: TransactionWithRelations,
+): Pick<TransactionView, 'refundedMinor' | 'refundableMinor'> {
+  if (t.type !== TransactionType.EXPENSE) {
+    return { refundedMinor: null, refundableMinor: null };
+  }
+  const refunded = (t.refunds ?? []).reduce((s, r) => s + r.amountMinor, 0n);
+  const refundable = t.amountMinor > refunded ? t.amountMinor - refunded : 0n;
+  return {
+    refundedMinor: minorToString(refunded),
+    refundableMinor: minorToString(refundable),
+  };
+}
 
 export function serializeTransaction(
   t: TransactionWithRelations,
@@ -100,9 +165,28 @@ export function serializeTransaction(
         : null,
     direction: t.adjustmentDirection,
     paymentMethod: t.paymentMethod,
+    paymentInstrumentId: t.paymentInstrumentId,
+    paymentInstrument: t.paymentInstrument
+      ? {
+          id: t.paymentInstrument.id,
+          label: t.paymentInstrument.label,
+          method: t.paymentInstrument.method,
+          isArchived: t.paymentInstrument.isArchived,
+        }
+      : null,
     payee: t.payee,
     note: t.note,
     relatedTransactionId: t.relatedTransactionId,
+    refundOf: t.relatedTransaction
+      ? {
+          id: t.relatedTransaction.id,
+          payee: t.relatedTransaction.payee,
+          amountMinor: minorToString(t.relatedTransaction.amountMinor),
+          occurredAt: t.relatedTransaction.occurredAt.toISOString(),
+          isDeleted: t.relatedTransaction.deletedAt !== null,
+        }
+      : null,
+    ...expenseRefundTotals(t),
     source: t.source,
     clientTransactionId: t.clientTransactionId,
     createdAt: t.createdAt.toISOString(),

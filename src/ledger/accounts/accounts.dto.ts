@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { AccountType } from '@prisma/client';
+import { AccountType, PaymentMethod } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
@@ -9,11 +9,13 @@ import {
   IsString,
   Matches,
   MaxLength,
+  ValidateIf,
 } from 'class-validator';
 import { IsSignedMinorAmount, toMinorUnits } from '../../common/money/money';
 import {
   toStrictBoolean,
   trimOrNull,
+  trimToNull,
 } from '../../common/validation/query-transforms';
 
 export class CreateAccountDto {
@@ -76,9 +78,12 @@ export class CreateAccountDto {
   @ApiPropertyOptional({
     maxLength: 60,
     nullable: true,
+    example: 'HDFC Bank',
+    description: 'Bank or provider, e.g. "HDFC Bank" or "Amazon Pay".',
   })
   @IsOptional()
-  @Transform(trimOrNull)
+  @Transform(trimToNull)
+  @ValidateIf((_, v) => v !== null)
   @IsString()
   @MaxLength(60)
   institution?: string | null;
@@ -106,6 +111,18 @@ export class UpdateAccountDto {
   @IsEnum(AccountType)
   type?: AccountType;
 
+  @ApiPropertyOptional({
+    maxLength: 60,
+    nullable: true,
+    description: 'null clears.',
+  })
+  @IsOptional()
+  @Transform(trimToNull)
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  @MaxLength(60)
+  institution?: string | null;
+
   @ApiPropertyOptional({ type: String, example: '250000' })
   @IsOptional()
   @Transform(toMinorUnits)
@@ -114,7 +131,7 @@ export class UpdateAccountDto {
 
   @ApiPropertyOptional({
     description:
-      'Only `true` is accepted; set another account as default to move it.',
+      '`true` makes this the default. `false` is ignored on a non-default account and rejected on the default (make another account default instead).',
   })
   @IsOptional()
   @Transform(toStrictBoolean)
@@ -136,4 +153,36 @@ export class ListAccountsQueryDto {
   @Transform(toStrictBoolean)
   @IsBoolean()
   includeArchived?: boolean;
+}
+
+export class CreatePaymentInstrumentDto {
+  @ApiProperty({
+    enum: PaymentMethod,
+    description:
+      'Must be allowed for the account type (see AccountView.paymentMethods.allowed).',
+  })
+  @IsEnum(PaymentMethod)
+  method!: PaymentMethod;
+
+  @ApiProperty({ example: 'HDFC Debit ••4821', maxLength: 60 })
+  @Transform(trimOrNull)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(60)
+  label!: string;
+}
+
+export class UpdatePaymentInstrumentDto {
+  @ApiPropertyOptional({ maxLength: 60 })
+  @IsOptional()
+  @Transform(trimOrNull)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(60)
+  label?: string;
+
+  @ApiPropertyOptional({ enum: PaymentMethod })
+  @IsOptional()
+  @IsEnum(PaymentMethod)
+  method?: PaymentMethod;
 }

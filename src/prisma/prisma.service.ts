@@ -60,10 +60,7 @@ export function buildPooledDatabaseUrl(
     );
   }
   if (!parsed.searchParams.has('pool_timeout')) {
-    parsed.searchParams.set(
-      'pool_timeout',
-      String(options.poolTimeoutSeconds),
-    );
+    parsed.searchParams.set('pool_timeout', String(options.poolTimeoutSeconds));
   }
   if (!parsed.searchParams.has('connect_timeout')) {
     parsed.searchParams.set(

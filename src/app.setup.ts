@@ -68,21 +68,28 @@ export function configureArthaApp(app: INestApplication): void {
       requestOrigin: string | undefined,
       callback: (err: Error | null, allow?: boolean) => void,
     ) => {
-      // Allow native mobile clients, curl, or server-to-server requests without Origin header
+      // Native mobile clients, curl and server-to-server calls send no Origin;
+      // CORS only governs browsers, so those are always allowed.
       if (!requestOrigin) return callback(null, true);
-      if (
-        !corsOrigins ||
-        corsOrigins.length === 0 ||
-        corsOrigins.includes(requestOrigin) ||
-        nodeEnv !== 'production'
-      ) {
+      // Outside production any origin may call (local web tooling). In
+      // production a browser origin must be listed explicitly: an empty list
+      // means "no browser origins", never "every origin".
+      if (nodeEnv !== 'production' || corsOrigins?.includes(requestOrigin)) {
         return callback(null, true);
       }
-      return callback(new Error('Not allowed by CORS'));
+      // Omit CORS headers (the browser blocks the call) rather than erroring.
+      return callback(null, false);
     },
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
-    credentials: true,
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'Accept',
+      'X-Correlation-Id',
+    ],
+    exposedHeaders: ['X-Correlation-Id'],
+    // Auth is a Bearer token, never a cookie, so credentialed CORS is not needed.
+    credentials: false,
   });
 
   app.useGlobalPipes(
@@ -122,4 +129,3 @@ export function configureArthaApp(app: INestApplication): void {
     SwaggerModule.setup('api/v1/docs', app, document);
   }
 }
-

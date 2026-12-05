@@ -25,6 +25,7 @@ export interface TransactionInput {
   accountId?: string | null;
   direction?: AdjustmentDirection | null;
   paymentMethod?: PaymentMethod | null;
+  paymentInstrumentId?: string | null;
   payee?: string | null;
   note?: string | null;
   relatedTransactionId?: string | null;
@@ -40,6 +41,7 @@ export interface TransactionDraft {
   destinationAccountId: string | null;
   adjustmentDirection: AdjustmentDirection | null;
   paymentMethod: PaymentMethod | null;
+  paymentInstrumentId: string | null;
   payee: string | null;
   note: string | null;
   relatedTransactionId: string | null;
@@ -91,7 +93,13 @@ export const TYPE_RULES: Record<TransactionType, TypeRule> = {
     forbidden: ['categoryId', 'accountId', 'direction', 'relatedTransactionId'],
   },
   REFUND: {
-    required: ['amountMinor', 'occurredAt', 'destinationAccountId'],
+    // A refund is always money back for a specific expense.
+    required: [
+      'amountMinor',
+      'occurredAt',
+      'destinationAccountId',
+      'relatedTransactionId',
+    ],
     forbidden: ['sourceAccountId', 'accountId', 'direction'],
   },
   ADJUSTMENT: {
@@ -102,11 +110,56 @@ export const TYPE_RULES: Record<TransactionType, TypeRule> = {
       'categoryId',
       'relatedTransactionId',
       'paymentMethod',
+      'paymentInstrumentId',
     ],
   },
 };
 
+/** Types whose payee is mandatory: who was paid, or who paid you. */
+export const PAYEE_REQUIRED: ReadonlySet<TransactionType> = new Set([
+  TransactionType.EXPENSE,
+  TransactionType.INCOME,
+]);
+
+/**
+ * The account whose payment rails apply: money leaves the source for
+ * EXPENSE/TRANSFER and arrives in the destination for INCOME/REFUND.
+ */
+export function paymentAccountId(draft: TransactionDraft): string | null {
+  switch (draft.type) {
+    case TransactionType.EXPENSE:
+    case TransactionType.TRANSFER:
+      return draft.sourceAccountId;
+    case TransactionType.INCOME:
+    case TransactionType.REFUND:
+      return draft.destinationAccountId;
+    default:
+      return null;
+  }
+}
+
 const isPresent = (v: unknown) => v !== undefined && v !== null && v !== '';
+
+/** Plain-language text for a missing required field, shown to people as-is. */
+const REQUIRED_MESSAGES: Partial<Record<Field, string>> = {
+  amountMinor: 'Enter an amount.',
+  occurredAt: 'Choose a date.',
+  sourceAccountId: 'Choose the account the money left from.',
+  destinationAccountId: 'Choose the account the money went into.',
+  accountId: 'Choose the account to adjust.',
+  categoryId: 'Choose a category.',
+  direction: 'Choose whether the balance goes up or down.',
+  note: 'Add a reason for this adjustment.',
+  relatedTransactionId: 'Choose the expense this refund is for.',
+};
+
+const TYPE_LABEL: Record<TransactionType, string> = {
+  EXPENSE: 'an expense',
+  INCOME: 'income',
+  TRANSFER: 'a transfer',
+  REFUND: 'a refund',
+  ADJUSTMENT: 'an adjustment',
+};
 
 /**
  * Applies the per-type rules. Reports every violation at once so the client can
@@ -120,7 +173,9 @@ export function buildDraft(input: TransactionInput): TransactionDraft {
     if (!isPresent(input[field])) {
       violations.push({
         field,
-        message: `${field} is required for ${input.type}.`,
+        message:
+          REQUIRED_MESSAGES[field] ??
+          `${field} is required for ${TYPE_LABEL[input.type]}.`,
       });
     }
   }
@@ -128,7 +183,7 @@ export function buildDraft(input: TransactionInput): TransactionDraft {
     if (isPresent(input[field])) {
       violations.push({
         field,
-        message: `${field} is not allowed for ${input.type}.`,
+        message: `${field} cannot be set on ${TYPE_LABEL[input.type]}.`,
       });
     }
   }
@@ -174,6 +229,7 @@ export function buildDraft(input: TransactionInput): TransactionDraft {
       : (input.destinationAccountId ?? null),
     adjustmentDirection: direction,
     paymentMethod: input.paymentMethod ?? null,
+    paymentInstrumentId: input.paymentInstrumentId ?? null,
     payee: input.payee ?? null,
     note: input.note ?? null,
     relatedTransactionId: input.relatedTransactionId ?? null,
@@ -195,6 +251,7 @@ export function inputFromStored(t: Transaction): TransactionInput {
       : undefined,
     direction: t.adjustmentDirection ?? undefined,
     paymentMethod: t.paymentMethod,
+    paymentInstrumentId: t.paymentInstrumentId,
     payee: t.payee,
     note: t.note,
     relatedTransactionId: t.relatedTransactionId,
@@ -233,6 +290,9 @@ export function fingerprintDraft(draft: TransactionDraft): string {
     draft.payee,
     draft.note,
     draft.relatedTransactionId,
+    // Appended only when set, so fingerprints of requests made before
+    // instruments existed stay unchanged and their retries still replay.
+    ...(draft.paymentInstrumentId ? [draft.paymentInstrumentId] : []),
   ]);
   return createHash('sha256').update(canonical).digest('hex');
 }

@@ -1137,7 +1137,7 @@ describe('Artha Authentication & Authorization E2E Suite', () => {
           occurredAt: new Date().toISOString(),
           sourceAccountId: payload(accountsRes).accounts[0].id,
           categoryId: payload(categoriesRes).categories[0].id,
-          paymentMethod: 'UPI',
+          paymentMethod: 'CASH',
           payee: 'Swiggy',
         })
         .expect(201);

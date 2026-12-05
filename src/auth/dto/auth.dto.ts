@@ -243,13 +243,17 @@ export class LogoutDto {
 }
 
 export class ReauthenticateDto {
-  @ApiPropertyOptional({ description: 'Account password for re-authentication' })
+  @ApiPropertyOptional({
+    description: 'Account password for re-authentication',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(128)
   password?: string;
 
-  @ApiPropertyOptional({ description: '4 to 6 digit app PIN for re-authentication' })
+  @ApiPropertyOptional({
+    description: '4 to 6 digit app PIN for re-authentication',
+  })
   @IsOptional()
   @IsString()
   @Matches(/^\d{4,6}$/, { message: 'PIN must be 4 to 6 digits.' })
@@ -323,7 +327,8 @@ export class UpdateProfileDto {
 
   @ApiPropertyOptional({
     example: 'Asia/Kolkata',
-    description: 'IANA time zone that defines "today", "this month", etc. for your data.',
+    description:
+      'IANA time zone that defines "today", "this month", etc. for your data.',
   })
   @Transform(trimString)
   @IsOptional()
@@ -358,4 +363,3 @@ export class DeleteAccountDto {
   @Matches(/^\d{4,6}$/, { message: 'PIN must be 4 to 6 numeric digits.' })
   pin?: string;
 }
-

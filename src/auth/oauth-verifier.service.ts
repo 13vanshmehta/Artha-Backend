@@ -128,10 +128,14 @@ export class OAuthVerifierService {
     }
 
     try {
-      const { payload } = await jwtVerify(identityToken.trim(), this.appleJwks, {
-        issuer: 'https://appleid.apple.com',
-        audience: allowedClientIds,
-      });
+      const { payload } = await jwtVerify(
+        identityToken.trim(),
+        this.appleJwks,
+        {
+          issuer: 'https://appleid.apple.com',
+          audience: allowedClientIds,
+        },
+      );
 
       if (!payload.sub || typeof payload.sub !== 'string') {
         throw new Error('Missing Apple subject claim');

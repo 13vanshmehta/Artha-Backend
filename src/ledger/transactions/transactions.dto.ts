@@ -11,6 +11,7 @@ import {
   IsIn,
   IsInt,
   IsISO8601,
+  IsNumber,
   IsOptional,
   IsString,
   IsUUID,
@@ -23,6 +24,7 @@ import {
 import {
   IsNonNegativeMinorAmount,
   IsPositiveMinorAmount,
+  MAX_AMOUNT_MINOR,
   toMinorUnits,
 } from '../../common/money/money';
 import {
@@ -100,10 +102,25 @@ class TransactionFieldsDto {
   @IsEnum(AdjustmentDirection)
   direction?: AdjustmentDirection;
 
-  @ApiPropertyOptional({ enum: PaymentMethod, nullable: true })
+  @ApiPropertyOptional({
+    enum: PaymentMethod,
+    nullable: true,
+    description:
+      'How the money moved. Must be allowed for the paying/receiving account type; defaults by account type (CASH→CASH, WALLET→WALLET, CREDIT_CARD→CREDIT_CARD). Required for an EXPENSE from a BANK account.',
+  })
   @IsOptional()
   @IsEnum(PaymentMethod)
   paymentMethod?: PaymentMethod | null;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    nullable: true,
+    description:
+      'A payment instrument on the paying/receiving account (see /accounts/:id/payment-instruments). Sets paymentMethod.',
+  })
+  @IsOptional()
+  @IsUUID()
+  paymentInstrumentId?: string | null;
 
   @ApiPropertyOptional({
     maxLength: 120,
@@ -138,36 +155,68 @@ class TransactionFieldsDto {
   @MaxLength(500)
   reason?: string | null;
 
-  @ApiPropertyOptional({ description: 'Legacy client alias for amountMinor.' })
+  // ---- Legacy client aliases. Validated exactly like the field they stand
+  // for; the canonical field wins when both are sent.
+
+  @ApiPropertyOptional({
+    description:
+      'Legacy alias for amountMinor, in major units (e.g. 500.25). Ignored when amountMinor is sent.',
+  })
   @IsOptional()
+  @IsNumber(
+    { allowNaN: false, allowInfinity: false, maxDecimalPlaces: 2 },
+    { message: 'amount must be a number with at most 2 decimal places.' },
+  )
+  @Min(0.01)
+  @Max(Number(MAX_AMOUNT_MINOR / 100n))
   amount?: number;
 
-  @ApiPropertyOptional({ description: 'Legacy client alias for occurredAt.' })
+  @ApiPropertyOptional({ description: 'Legacy alias for occurredAt.' })
   @IsOptional()
+  @IsISO8601(
+    { strict: true },
+    { message: 'incurredAt must be an ISO-8601 date-time.' },
+  )
   incurredAt?: string;
 
-  @ApiPropertyOptional({ description: 'Category name display alias.' })
+  @ApiPropertyOptional({
+    description:
+      'Category name, used only when categoryId is not sent. Must match one of your active categories of the right type.',
+  })
   @IsOptional()
+  @Transform(trimToNull)
+  @ValidateIf((_, v) => v !== null)
   @IsString()
-  category?: string;
+  @MaxLength(40)
+  category?: string | null;
 
-  @ApiPropertyOptional({ description: 'Legacy client alias for payee.' })
+  @ApiPropertyOptional({ description: 'Legacy alias for payee.' })
   @IsOptional()
+  @Transform(trimToNull)
+  @ValidateIf((_, v) => v !== null)
   @IsString()
-  merchant?: string;
+  @MaxLength(120)
+  merchant?: string | null;
 
-  @ApiPropertyOptional({ description: 'Legacy client alias for note.' })
+  @ApiPropertyOptional({ description: 'Legacy alias for note.' })
   @IsOptional()
+  @Transform(trimToNull)
+  @ValidateIf((_, v) => v !== null)
   @IsString()
-  notes?: string;
+  @MaxLength(500)
+  notes?: string | null;
 
-  @ApiPropertyOptional({ description: 'Legacy client alias for relatedTransactionId.' })
+  @ApiPropertyOptional({
+    description: 'Legacy alias for relatedTransactionId.',
+  })
   @IsOptional()
-  originalTransactionId?: string;
+  @IsUUID()
+  originalTransactionId?: string | null;
 
-  @ApiPropertyOptional({ description: 'Legacy client alias for direction.' })
+  @ApiPropertyOptional({ description: 'Legacy alias for direction.' })
   @IsOptional()
-  adjustmentDirection?: AdjustmentDirection;
+  @IsEnum(AdjustmentDirection)
+  adjustmentDirection?: AdjustmentDirection | null;
 
   @ApiPropertyOptional({
     format: 'uuid',
@@ -245,6 +294,44 @@ export class ListTransactionsQueryDto extends DateRangeQueryDto {
   @ArrayMaxSize(7)
   @IsEnum(PaymentMethod, { each: true })
   paymentMethods?: PaymentMethod[];
+
+  @ApiPropertyOptional({
+    type: [String],
+    description: 'Comma-separated payment instrument UUIDs (e.g. one card).',
+  })
+  @IsOptional()
+  @Transform(toStringList)
+  @ArrayMaxSize(50)
+  @IsUUID('all', { each: true })
+  paymentInstrumentIds?: string[];
+
+  // Single-value aliases some clients send; merged into the lists above.
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'Alias: adds one account to accountIds (source OR destination).',
+  })
+  @IsOptional()
+  @IsUUID()
+  accountId?: string;
+
+  @ApiPropertyOptional({ format: 'uuid', description: 'Alias of accountId.' })
+  @IsOptional()
+  @IsUUID()
+  sourceAccountId?: string;
+
+  @ApiPropertyOptional({ format: 'uuid', description: 'Alias of accountId.' })
+  @IsOptional()
+  @IsUUID()
+  destinationAccountId?: string;
+
+  @ApiPropertyOptional({
+    enum: PaymentMethod,
+    description: 'Alias: adds one method to paymentMethods.',
+  })
+  @IsOptional()
+  @IsEnum(PaymentMethod)
+  paymentMethod?: PaymentMethod;
 
   @ApiPropertyOptional({ type: String, description: 'Inclusive, minor units.' })
   @IsOptional()

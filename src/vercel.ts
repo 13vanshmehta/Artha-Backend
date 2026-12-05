@@ -32,10 +32,7 @@ async function getExpressApp(): Promise<Express> {
   return bootstrapPromise;
 }
 
-export async function handler(
-  req: Request,
-  res: Response,
-): Promise<void> {
+export async function handler(req: Request, res: Response): Promise<void> {
   const app = await getExpressApp();
   app(req, res);
 }

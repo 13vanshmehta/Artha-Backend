@@ -36,4 +36,3 @@ export class AddGroupMemberDto {
   @IsEnum(GroupRole)
   role?: GroupRole;
 }
-

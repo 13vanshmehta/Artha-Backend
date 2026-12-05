@@ -50,7 +50,8 @@ export function extractClientIp(req: Record<string, unknown>): string | null {
         .split(',')
         .map((entry) => entry.trim())
         .filter(Boolean);
-      const candidate = chain.length >= hops ? chain[chain.length - hops] : undefined;
+      const candidate =
+        chain.length >= hops ? chain[chain.length - hops] : undefined;
       if (candidate && isIP(candidate)) {
         return candidate.slice(0, 64);
       }
@@ -81,4 +82,3 @@ export class IpAwareThrottlerGuard extends ThrottlerGuard {
     return extractClientIp(req) ?? 'unknown-client';
   }
 }
-

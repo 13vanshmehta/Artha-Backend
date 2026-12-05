@@ -108,9 +108,10 @@ describe('transaction type rules', () => {
     ).toMatchObject({ categoryId: null });
   });
 
-  it('REFUND: destination required, category and related optional', () => {
+  it('REFUND: destination and the refunded expense required, category optional', () => {
     expect(fieldErrors(() => buildDraft(base('REFUND')))).toEqual([
       'destinationAccountId',
+      'relatedTransactionId',
     ]);
     expect(
       buildDraft(

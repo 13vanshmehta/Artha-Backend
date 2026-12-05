@@ -11,16 +11,28 @@ export interface CategoryView {
   icon: string | null;
   color: string | null;
   isSystem: boolean;
+  /** Convenience inverse of isSystem: created by this user. */
+  isCustom: boolean;
   systemKey: string | null;
+  /** Archived (custom) or hidden by this user (system). Not offered in pickers. */
   isArchived: boolean;
+  /** System category this user removed from their pickers. */
+  isHidden: boolean;
   sortOrder: number;
 }
+
+export const MAX_ACTIVE_CUSTOM_CATEGORIES = 100;
 
 type Db = PrismaService | Prisma.TransactionClient;
 
 /** Categories a user may see: every system category plus their own. */
 export function visibleTo(userId: string): Prisma.CategoryWhereInput {
   return { OR: [{ isSystem: true }, { userId }] };
+}
+
+/** Excludes system categories this user has hidden. */
+export function notHiddenBy(userId: string): Prisma.CategoryWhereInput {
+  return { hiddenBy: { none: { userId } } };
 }
 
 @Injectable()
@@ -36,9 +48,12 @@ export class CategoriesService {
         AND: [
           visibleTo(userId),
           filter.type ? { type: filter.type } : {},
-          filter.includeArchived ? {} : { isArchived: false },
+          filter.includeArchived
+            ? {}
+            : { isArchived: false, ...notHiddenBy(userId) },
         ],
       },
+      include: { hiddenBy: { where: { userId }, select: { userId: true } } },
       // System categories first in their curated order, then the user's own.
       orderBy: [
         { type: 'asc' },
@@ -48,11 +63,14 @@ export class CategoriesService {
         { id: 'asc' },
       ],
     });
-    return categories.map((c) => CategoriesService.serialize(c));
+    return categories.map((c) =>
+      CategoriesService.serialize(c, c.hiddenBy.length > 0),
+    );
   }
 
   async create(userId: string, dto: CreateCategoryDto): Promise<CategoryView> {
     await this.assertNameFree(userId, dto.type, dto.name);
+    await this.assertBelowLimit(userId);
     try {
       const created = await this.prisma.category.create({
         data: {
@@ -82,7 +100,26 @@ export class CategoriesService {
     categoryId: string,
     dto: UpdateCategoryDto,
   ): Promise<CategoryView> {
-    const current = await this.findEditable(userId, categoryId);
+    const visible = await this.findVisible(userId, categoryId);
+    if (visible.isSystem) {
+      // The only change a user may make to a built-in category is to show it
+      // again after hiding it.
+      const onlyUnhide =
+        dto.isArchived === false &&
+        dto.name === undefined &&
+        dto.icon === undefined &&
+        dto.color === undefined &&
+        dto.sortOrder === undefined;
+      if (!onlyUnhide) throw LedgerErrors.systemCategoryReadOnly();
+      await this.prisma.userHiddenCategory.deleteMany({
+        where: { userId, categoryId: visible.id },
+      });
+      return CategoriesService.serialize(visible, false);
+    }
+    const current = visible;
+    if (dto.isArchived === false && current.isArchived) {
+      await this.assertBelowLimit(userId);
+    }
     const nextName = dto.name ?? current.name;
     const nextArchived = dto.isArchived ?? current.isArchived;
     const nameOrStateChanged =
@@ -116,9 +153,22 @@ export class CategoriesService {
     }
   }
 
-  /** Archive only: transactions keep their category for history and analytics. */
+  /**
+   * Removes a category from this user's pickers. Custom categories are
+   * archived; built-in ones are hidden for this user only. Either way past
+   * transactions and analytics keep the category.
+   */
   async archive(userId: string, categoryId: string): Promise<CategoryView> {
-    const current = await this.findEditable(userId, categoryId);
+    const visible = await this.findVisible(userId, categoryId);
+    if (visible.isSystem) {
+      await this.prisma.userHiddenCategory.upsert({
+        where: { userId_categoryId: { userId, categoryId: visible.id } },
+        create: { userId, categoryId: visible.id },
+        update: {},
+      });
+      return CategoriesService.serialize(visible, true);
+    }
+    const current = visible;
     const updated = current.isArchived
       ? current
       : await this.prisma.category.update({
@@ -141,13 +191,16 @@ export class CategoriesService {
     return category;
   }
 
-  private async findEditable(
-    userId: string,
-    categoryId: string,
-  ): Promise<Category> {
-    const category = await this.findVisible(userId, categoryId);
-    if (category.isSystem) throw LedgerErrors.systemCategoryReadOnly();
-    return category;
+  private async assertBelowLimit(userId: string): Promise<void> {
+    const active = await this.prisma.category.count({
+      where: { userId, isSystem: false, isArchived: false },
+    });
+    if (active >= MAX_ACTIVE_CUSTOM_CATEGORIES) {
+      throw LedgerErrors.limitReached(
+        'custom categories',
+        MAX_ACTIVE_CUSTOM_CATEGORIES,
+      );
+    }
   }
 
   /**
@@ -160,10 +213,13 @@ export class CategoriesService {
     name: string,
     excludeId?: string,
   ): Promise<void> {
+    // No catch-all bucket: every entry should get a meaningful category.
+    if (/^others?$/i.test(name.trim())) throw LedgerErrors.vagueCategoryName();
     const clash = await this.prisma.category.findFirst({
       where: {
         AND: [
           visibleTo(userId),
+          notHiddenBy(userId),
           {
             type,
             isArchived: false,
@@ -177,7 +233,7 @@ export class CategoriesService {
     if (clash) throw LedgerErrors.duplicateName('category');
   }
 
-  static serialize(c: Category): CategoryView {
+  static serialize(c: Category, hidden = false): CategoryView {
     return {
       id: c.id,
       name: c.name,
@@ -185,8 +241,10 @@ export class CategoriesService {
       icon: c.icon,
       color: c.color,
       isSystem: c.isSystem,
+      isCustom: !c.isSystem,
       systemKey: c.systemKey,
-      isArchived: c.isArchived,
+      isArchived: c.isArchived || hidden,
+      isHidden: hidden,
       sortOrder: c.sortOrder,
     };
   }

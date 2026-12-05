@@ -5,7 +5,10 @@ import { redactMetadata } from '../common/logging/security-logger.service';
 import { validateEnvironment } from '../config/env.validation';
 import { GroupAuthorizationService } from '../groups/group-authorization.service';
 import { GroupsController } from '../groups/groups.controller';
-import { buildPooledDatabaseUrl, PrismaService } from '../prisma/prisma.service';
+import {
+  buildPooledDatabaseUrl,
+  PrismaService,
+} from '../prisma/prisma.service';
 import { CryptoService } from './crypto.service';
 import { MailService } from './mail.service';
 
@@ -127,7 +130,10 @@ describe('CryptoService, Redaction, Authorization & Environment Validation (Unit
         DATABASE_URL: makeMockDatabaseUrl(),
         JWT_ISSUER: 'https://auth.artha.app',
         JWT_AUDIENCE: 'artha-mobile-client',
-        JWT_SIGNING_SECRET: 'unit-test-signing-secret-token-value-'.padEnd(48, '0'),
+        JWT_SIGNING_SECRET: 'unit-test-signing-secret-token-value-'.padEnd(
+          48,
+          '0',
+        ),
         EMAIL_PROVIDER: 'local-outbox',
       }),
     ).toThrow(/EMAIL_PROVIDER="local-outbox" is forbidden in production/);
@@ -344,4 +350,3 @@ describe('CryptoService, Redaction, Authorization & Environment Validation (Unit
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 });
-

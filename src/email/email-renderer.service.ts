@@ -33,11 +33,13 @@ export class EmailRendererService {
     const tokens = EMAIL_DESIGN_TOKENS;
     this.config = {
       appName:
-        (this.configService.get('APP_NAME' as unknown as keyof ValidatedEnvConfig) as string) ||
-        tokens.branding.appName,
+        (this.configService.get(
+          'APP_NAME' as unknown as keyof ValidatedEnvConfig,
+        ) as string) || tokens.branding.appName,
       appUrl:
-        (this.configService.get('APP_URL' as unknown as keyof ValidatedEnvConfig) as string) ||
-        tokens.branding.defaultAppUrl,
+        (this.configService.get(
+          'APP_URL' as unknown as keyof ValidatedEnvConfig,
+        ) as string) || tokens.branding.defaultAppUrl,
       supportEmail:
         (this.configService.get(
           'SUPPORT_EMAIL' as unknown as keyof ValidatedEnvConfig,
@@ -59,7 +61,10 @@ export class EmailRendererService {
   ): RenderedEmail {
     switch (templateKey) {
       case 'welcome':
-        return renderWelcomeTemplate(data as EmailTemplateMap['welcome'], this.config);
+        return renderWelcomeTemplate(
+          data as EmailTemplateMap['welcome'],
+          this.config,
+        );
       case 'verification_otp':
         return renderVerificationOtpTemplate(
           data as EmailTemplateMap['verification_otp'],

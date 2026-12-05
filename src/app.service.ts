@@ -1,7 +1,4 @@
-import {
-  Injectable,
-  ServiceUnavailableException,
-} from '@nestjs/common';
+import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { CacheService } from './common/cache/cache.service';
 import { PrismaService } from './prisma/prisma.service';
 
@@ -27,13 +24,16 @@ export class AppService {
   getLiveness(): {
     status: string;
     uptimeSeconds: number;
-    memoryUsage: NodeJS.MemoryUsage;
+    memoryUsage?: NodeJS.MemoryUsage;
     timestamp: string;
   } {
     return {
       status: 'alive',
       uptimeSeconds: Math.floor(process.uptime()),
-      memoryUsage: process.memoryUsage(),
+      // Process internals are for local debugging, not for the public internet.
+      ...(process.env.NODE_ENV === 'production'
+        ? {}
+        : { memoryUsage: process.memoryUsage() }),
       timestamp: new Date().toISOString(),
     };
   }

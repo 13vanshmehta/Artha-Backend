@@ -317,7 +317,11 @@ export class AuthService {
     // Same cooldown as resend, so repeated sign-ups cannot be used to flood an inbox.
     const latestChallenge =
       await this.prisma.emailVerificationChallenge.findFirst({
-        where: { userId: existing.id, consumedAt: null, purpose: EmailChallengePurpose.SIGNUP_VERIFICATION },
+        where: {
+          userId: existing.id,
+          consumedAt: null,
+          purpose: EmailChallengePurpose.SIGNUP_VERIFICATION,
+        },
         orderBy: { createdAt: 'desc' },
       });
     if (latestChallenge && latestChallenge.resendAvailableAt > now) {
@@ -344,7 +348,11 @@ export class AuthService {
 
     const updatedUser = await this.prisma.$transaction(async (tx) => {
       await tx.emailVerificationChallenge.updateMany({
-        where: { userId: existing.id, consumedAt: null, purpose: EmailChallengePurpose.SIGNUP_VERIFICATION },
+        where: {
+          userId: existing.id,
+          consumedAt: null,
+          purpose: EmailChallengePurpose.SIGNUP_VERIFICATION,
+        },
         data: { consumedAt: now },
       });
       await tx.emailVerificationChallenge.create({
@@ -458,7 +466,11 @@ export class AuthService {
 
     await this.prisma.$transaction(async (tx) => {
       await tx.emailVerificationChallenge.updateMany({
-        where: { userId: user.id, consumedAt: null, purpose: EmailChallengePurpose.SIGNUP_VERIFICATION },
+        where: {
+          userId: user.id,
+          consumedAt: null,
+          purpose: EmailChallengePurpose.SIGNUP_VERIFICATION,
+        },
         data: { consumedAt: now },
       });
 
@@ -524,7 +536,10 @@ export class AuthService {
 
     const latestChallenge =
       await this.prisma.emailVerificationChallenge.findFirst({
-        where: { userId: user.id, purpose: EmailChallengePurpose.SIGNUP_VERIFICATION },
+        where: {
+          userId: user.id,
+          purpose: EmailChallengePurpose.SIGNUP_VERIFICATION,
+        },
         orderBy: { createdAt: 'desc' },
       });
 
@@ -655,7 +670,9 @@ export class AuthService {
       return tx.user.update({
         where: { id: user.id },
         data: {
-          ...(verifiedPasswordHash ? { passwordHash: verifiedPasswordHash } : {}),
+          ...(verifiedPasswordHash
+            ? { passwordHash: verifiedPasswordHash }
+            : {}),
           emailVerifiedAt: user.emailVerifiedAt ?? now,
           status:
             user.status === UserStatus.UNVERIFIED
@@ -1118,9 +1135,12 @@ export class AuthService {
     }
 
     const user = session.user;
-    const reauthWindowSeconds = this.configService.get('REAUTH_WINDOW_SECONDS', {
-      infer: true,
-    });
+    const reauthWindowSeconds = this.configService.get(
+      'REAUTH_WINDOW_SECONDS',
+      {
+        infer: true,
+      },
+    );
     const now = new Date();
     const isRecentlyReauthenticated =
       session.lastReauthenticatedAt !== null &&
@@ -1322,7 +1342,8 @@ export class AuthService {
           user.status === UserStatus.UNVERIFIED &&
           verified.emailVerified &&
           verified.email === user.normalizedEmail;
-        const shouldUpdateAvatar = !user.avatarUrl && Boolean(verified.avatarUrl);
+        const shouldUpdateAvatar =
+          !user.avatarUrl && Boolean(verified.avatarUrl);
 
         if (shouldActivate || shouldUpdateAvatar) {
           return tx.user.update({
@@ -1616,9 +1637,7 @@ export class AuthService {
       });
     }
 
-    const targetIdentity = user.identities.find(
-      (i) => i.provider === provider,
-    );
+    const targetIdentity = user.identities.find((i) => i.provider === provider);
     if (!targetIdentity) {
       throw new NotFoundException({
         errorCode: 'OAUTH_IDENTITY_NOT_LINKED',
@@ -1758,7 +1777,10 @@ export class AuthService {
    * Returns null for anything else, which the caller treats as token theft.
    */
   private async findGraceRetryReplacement(
-    consumedToken: { consumedAt: Date | null; replacedByTokenId: string | null },
+    consumedToken: {
+      consumedAt: Date | null;
+      replacedByTokenId: string | null;
+    },
     now: Date,
   ): Promise<RefreshTokenWithSession | null> {
     const graceSeconds = this.configService.get(
@@ -1834,8 +1856,7 @@ export class AuthService {
       candidateExpiry < session.expiresAt ? candidateExpiry : session.expiresAt;
 
     const newRawRefreshToken = this.cryptoService.generateOpaqueToken(48);
-    const newTokenHash =
-      this.cryptoService.hashOpaqueToken(newRawRefreshToken);
+    const newTokenHash = this.cryptoService.hashOpaqueToken(newRawRefreshToken);
 
     const rotated = await this.prisma.$transaction(async (tx) => {
       // Atomic conditional consumption so concurrent refresh calls with the same token cannot both rotate
@@ -2031,7 +2052,11 @@ export class AuthService {
       const match = ua.match(/android (\d+(\.\d+)?)/);
       return match ? `Android ${match[1]}` : 'Android';
     }
-    if (p.includes('mac') || ua.includes('macintosh') || ua.includes('mac os')) {
+    if (
+      p.includes('mac') ||
+      ua.includes('macintosh') ||
+      ua.includes('mac os')
+    ) {
       return 'macOS';
     }
     if (p.includes('win') || ua.includes('windows')) {
@@ -2137,7 +2162,11 @@ export class AuthService {
     targetSessionId: string,
     reqMeta: RequestMetadata,
     isSuspicious = false,
-  ): Promise<{ message: string; revokedSessionId: string; isSuspicious?: boolean }> {
+  ): Promise<{
+    message: string;
+    revokedSessionId: string;
+    isSuspicious?: boolean;
+  }> {
     const targetSession = await this.prisma.authSession.findFirst({
       where: {
         id: targetSessionId,
@@ -2385,9 +2414,12 @@ export class AuthService {
       });
     }
 
-    const reauthWindowSeconds = this.configService.get('REAUTH_WINDOW_SECONDS', {
-      infer: true,
-    });
+    const reauthWindowSeconds = this.configService.get(
+      'REAUTH_WINDOW_SECONDS',
+      {
+        infer: true,
+      },
+    );
     const isRecentlyReauthenticated =
       session.lastReauthenticatedAt !== null &&
       Date.now() - session.lastReauthenticatedAt.getTime() <=
@@ -2459,7 +2491,11 @@ export class AuthService {
     const now = new Date();
     const latestChallenge =
       await this.prisma.emailVerificationChallenge.findFirst({
-        where: { userId, consumedAt: null, purpose: EmailChallengePurpose.EMAIL_CHANGE },
+        where: {
+          userId,
+          consumedAt: null,
+          purpose: EmailChallengePurpose.EMAIL_CHANGE,
+        },
         orderBy: { createdAt: 'desc' },
       });
 
@@ -2486,7 +2522,11 @@ export class AuthService {
 
     await this.prisma.$transaction(async (tx) => {
       await tx.emailVerificationChallenge.updateMany({
-        where: { userId, consumedAt: null, purpose: EmailChallengePurpose.EMAIL_CHANGE },
+        where: {
+          userId,
+          consumedAt: null,
+          purpose: EmailChallengePurpose.EMAIL_CHANGE,
+        },
         data: { consumedAt: now },
       });
 
@@ -2548,7 +2588,8 @@ export class AuthService {
     if (!latestChallenge || latestChallenge.email === user.email) {
       throw new BadRequestException({
         errorCode: 'NO_PENDING_EMAIL_CHANGE',
-        message: 'No pending email change request found. Please request a new one.',
+        message:
+          'No pending email change request found. Please request a new one.',
       });
     }
 
@@ -2697,7 +2738,9 @@ export class AuthService {
         changedAt: now,
       })
       .catch((err: Error) =>
-        this.logger.warn(`Failed to deliver email-changed notice to old address: ${err.message}`),
+        this.logger.warn(
+          `Failed to deliver email-changed notice to old address: ${err.message}`,
+        ),
       );
 
     this.mailService
@@ -2709,7 +2752,9 @@ export class AuthService {
         changedAt: now,
       })
       .catch((err: Error) =>
-        this.logger.warn(`Failed to deliver email-changed notice to new address: ${err.message}`),
+        this.logger.warn(
+          `Failed to deliver email-changed notice to new address: ${err.message}`,
+        ),
       );
 
     return {
@@ -2728,7 +2773,8 @@ export class AuthService {
     if (!dto.password && confirmation !== 'DELETE') {
       throw new BadRequestException({
         errorCode: 'CONFIRMATION_REQUIRED',
-        message: 'Please provide your password or type DELETE to confirm permanent account deletion.',
+        message:
+          'Please provide your password or type DELETE to confirm permanent account deletion.',
       });
     }
 
@@ -2938,8 +2984,7 @@ export class AuthService {
     });
 
     let nextPinHash = existingPref?.pinHash ?? null;
-    let nextPinEnabled =
-      dto.pinEnabled ?? existingPref?.pinEnabled ?? false;
+    let nextPinEnabled = dto.pinEnabled ?? existingPref?.pinEnabled ?? false;
 
     // If changing or disabling an existing PIN, verify currentPin if one is already set
     if (existingPref?.pinEnabled && existingPref.pinHash) {
@@ -2961,7 +3006,8 @@ export class AuthService {
       if (!dto.pin && !existingPref?.pinHash) {
         throw new BadRequestException({
           errorCode: 'PIN_REQUIRED',
-          message: 'A 4 to 6 digit numeric PIN is required when enabling PIN lock.',
+          message:
+            'A 4 to 6 digit numeric PIN is required when enabling PIN lock.',
         });
       }
       if (dto.pin) {
@@ -3048,7 +3094,8 @@ export class AuthService {
     if (!dto.password && !dto.pin) {
       throw new BadRequestException({
         errorCode: 'CREDENTIALS_REQUIRED',
-        message: 'Provide either your password or your app PIN to re-authenticate.',
+        message:
+          'Provide either your password or your app PIN to re-authenticate.',
       });
     }
 
@@ -3099,9 +3146,12 @@ export class AuthService {
       data: { lastReauthenticatedAt: now },
     });
 
-    const reauthWindowSeconds = this.configService.get('REAUTH_WINDOW_SECONDS', {
-      infer: true,
-    });
+    const reauthWindowSeconds = this.configService.get(
+      'REAUTH_WINDOW_SECONDS',
+      {
+        infer: true,
+      },
+    );
 
     await this.securityLogger.record({
       eventType: 'REAUTHENTICATED',
@@ -3358,7 +3408,9 @@ export class AuthService {
           signedInAt: now,
         })
         .catch((err: Error) =>
-          this.logger.warn(`Failed to deliver new-sign-in notice: ${err.message}`),
+          this.logger.warn(
+            `Failed to deliver new-sign-in notice: ${err.message}`,
+          ),
         );
     }
 
