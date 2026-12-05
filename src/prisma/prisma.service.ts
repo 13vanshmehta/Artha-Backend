@@ -52,7 +52,15 @@ export function buildPooledDatabaseUrl(
     parsed.searchParams.set('sslmode', 'require');
   }
 
-  // Conservative connection pool sizing for Aiven free-tier limits
+  // Neon pooled endpoints (-pooler.*) use pgBouncer, so Prisma needs pgbouncer=true
+  if (
+    parsed.hostname.includes('-pooler.') &&
+    !parsed.searchParams.has('pgbouncer')
+  ) {
+    parsed.searchParams.set('pgbouncer', 'true');
+  }
+
+  // Conservative connection pool sizing for Aiven/Neon free-tier limits
   if (!parsed.searchParams.has('connection_limit')) {
     parsed.searchParams.set(
       'connection_limit',
