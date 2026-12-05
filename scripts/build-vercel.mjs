@@ -13,6 +13,10 @@ esbuild.buildSync({
   format: 'esm',
   packages: 'external',
   outfile: 'api/index.mjs',
+  // dist/ is CommonJS; give the ESM bundle a real require() for externals.
+  banner: {
+    js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
+  },
 });
 
 // Vercel requires a static output directory even for API-only projects.
