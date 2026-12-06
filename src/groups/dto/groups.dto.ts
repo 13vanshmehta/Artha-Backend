@@ -1,13 +1,17 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { GroupRole } from '@prisma/client';
+import { GroupCategory, GroupRole } from '@prisma/client';
+import { Transform, Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsEnum,
+  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
   MaxLength,
+  Min,
 } from 'class-validator';
 
 export class CreateGroupDto {
@@ -17,6 +21,23 @@ export class CreateGroupDto {
   @MaxLength(80)
   name!: string;
 
+  @ApiPropertyOptional({ example: 'Flat 402 shared expenses' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  description?: string;
+
+  @ApiPropertyOptional({ enum: GroupCategory, default: GroupCategory.OTHER })
+  @IsOptional()
+  @IsEnum(GroupCategory)
+  category?: GroupCategory;
+
+  @ApiPropertyOptional({ example: 'https://cdn.artha.app/groups/flat.png' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500_000)
+  imageUrl?: string;
+
   @ApiPropertyOptional({ example: 'INR' })
   @IsOptional()
   @IsString()
@@ -24,6 +45,89 @@ export class CreateGroupDto {
     message: 'currency must be a 3-letter ISO 4217 currency code.',
   })
   currency?: string;
+
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  simplifyDebts?: boolean;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  allowMemberInvites?: boolean;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  allowMemberExpenseEdit?: boolean;
+}
+
+export class UpdateGroupDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(80)
+  name?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  description?: string | null;
+
+  @ApiPropertyOptional({ enum: GroupCategory })
+  @IsOptional()
+  @IsEnum(GroupCategory)
+  category?: GroupCategory;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500_000)
+  imageUrl?: string | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @Matches(/^[A-Za-z]{3}$/)
+  currency?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  simplifyDebts?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  allowMemberInvites?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  allowMemberExpenseEdit?: boolean;
+
+  @ApiPropertyOptional({ description: 'Optimistic concurrency version' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  version?: number;
+}
+
+export class ListGroupsQueryDto {
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @Transform(({ value }) => value === 'true' || value === true)
+  @IsBoolean()
+  includeArchived?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  search?: string;
 }
 
 export class AddGroupMemberDto {
@@ -35,4 +139,16 @@ export class AddGroupMemberDto {
   @IsOptional()
   @IsEnum(GroupRole)
   role?: GroupRole;
+}
+
+export class UpdateGroupMemberRoleDto {
+  @ApiProperty({ enum: [GroupRole.ADMIN, GroupRole.MEMBER] })
+  @IsEnum(GroupRole)
+  role!: GroupRole;
+}
+
+export class TransferGroupOwnershipDto {
+  @ApiProperty({ description: 'UUID of the new group owner (must be an active member)' })
+  @IsUUID()
+  newOwnerUserId!: string;
 }

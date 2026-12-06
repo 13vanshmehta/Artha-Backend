@@ -2,11 +2,14 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  forwardRef,
   HttpException,
   HttpStatus,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -25,6 +28,7 @@ import { SecurityLoggerService } from '../common/logging/security-logger.service
 import { ValidatedEnvConfig } from '../config/env.validation';
 import { isValidTimeZone } from '../common/time/local-calendar';
 import { PrismaService } from '../prisma/prisma.service';
+import { GuestReconciliationService } from '../groups/guest-reconciliation.service';
 import { CryptoService } from './crypto.service';
 import {
   AppleOAuthDto,
@@ -59,6 +63,7 @@ export interface SanitizedUser {
   displayName: string;
   email: string;
   phoneNumber?: string | null;
+  upiId?: string | null;
   avatarUrl?: string | null;
   timezone: string;
   emailVerified: boolean;
@@ -124,7 +129,21 @@ export class AuthService {
     private readonly oauthVerifier: OAuthVerifierService,
     private readonly securityLogger: SecurityLoggerService,
     private readonly cache: CacheService,
+    @Optional()
+    @Inject(forwardRef(() => GuestReconciliationService))
+    private readonly guestReconciliation?: GuestReconciliationService,
   ) {}
+
+  private async tryAutoLinkGuests(userId: string): Promise<void> {
+    if (!this.guestReconciliation) return;
+    try {
+      await this.guestReconciliation.autoLinkMatchingGuestsForUser(userId);
+    } catch (err) {
+      this.logger.warn(
+        `Auto-linking guests failed for user ${userId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
 
   private enforcePasswordPolicy(password: string): void {
     const minLength = this.configService.get('PASSWORD_MIN_LENGTH', {
@@ -699,6 +718,8 @@ export class AuthService {
       ipAddress: reqMeta.ipAddress,
       userAgent: reqMeta.userAgent,
     });
+
+    await this.tryAutoLinkGuests(verifiedUser.id);
 
     // Send transactional verification confirmed & welcome emails on first verification
     if (user.status === UserStatus.UNVERIFIED) {
@@ -1344,8 +1365,10 @@ export class AuthService {
           verified.email === user.normalizedEmail;
         const shouldUpdateAvatar =
           !user.avatarUrl && Boolean(verified.avatarUrl);
+        const shouldUpdatePhone =
+          !user.phoneNumber && Boolean(verified.phoneNumber);
 
-        if (shouldActivate || shouldUpdateAvatar) {
+        if (shouldActivate || shouldUpdateAvatar || shouldUpdatePhone) {
           return tx.user.update({
             where: { id: user.id },
             data: {
@@ -1356,6 +1379,7 @@ export class AuthService {
                   }
                 : {}),
               ...(shouldUpdateAvatar ? { avatarUrl: verified.avatarUrl } : {}),
+              ...(shouldUpdatePhone ? { phoneNumber: verified.phoneNumber } : {}),
             },
             include: {
               identities: true,
@@ -1365,6 +1389,8 @@ export class AuthService {
         }
         return user;
       });
+
+      await this.tryAutoLinkGuests(updatedUser.id);
 
       return this.createAuthenticatedSession({
         user: updatedUser,
@@ -1430,6 +1456,7 @@ export class AuthService {
             email: verified.email!,
             normalizedEmail,
             avatarUrl: verified.avatarUrl ?? null,
+            phoneNumber: verified.phoneNumber ?? null,
             isActive: true,
             emailVerifiedAt: now,
             status: UserStatus.ACTIVE,
@@ -1468,6 +1495,8 @@ export class AuthService {
             `Failed to deliver OAuth welcome email: ${err.message}`,
           ),
         );
+
+      await this.tryAutoLinkGuests(newUser.id);
 
       return this.createAuthenticatedSession({
         user: newUser,
@@ -2328,6 +2357,7 @@ export class AuthService {
     const updateData: {
       displayName?: string;
       phoneNumber?: string | null;
+      upiId?: string | null;
       timezone?: string;
     } = {};
 
@@ -2356,6 +2386,11 @@ export class AuthService {
       updateData.phoneNumber = dto.phoneNumber ? dto.phoneNumber.trim() : null;
     }
 
+    if (dto.upiId !== undefined) {
+      // Empty string clears it. VPAs are case-insensitive; store lower-case.
+      updateData.upiId = dto.upiId ? dto.upiId.trim().toLowerCase() : null;
+    }
+
     const updated = await this.prisma.user.update({
       where: { id: userId },
       data: updateData,
@@ -2376,6 +2411,10 @@ export class AuthService {
         timezoneUpdated: dto.timezone !== undefined,
       },
     });
+
+    if (updateData.phoneNumber) {
+      await this.tryAutoLinkGuests(userId);
+    }
 
     return this.sanitizeUser(updated);
   }
@@ -2726,6 +2765,8 @@ export class AuthService {
       userAgent: reqMeta.userAgent,
     });
 
+    await this.tryAutoLinkGuests(userId);
+
     // Protect other devices in case this change wasn't authorized by the account owner.
     await this.revokeOtherSessions(userId, sessionId, reqMeta);
 
@@ -2861,13 +2902,35 @@ export class AuthService {
             data: { role: GroupRole.OWNER },
           });
         } else {
-          await tx.expenseGroup.delete({ where: { id: group.id } });
+          const sharedCount = await tx.sharedExpense.count({
+            where: { groupId: group.id },
+          });
+          if (sharedCount > 0) {
+            await tx.expenseGroup.update({
+              where: { id: group.id },
+              data: { isArchived: true, archivedAt: now, deletedAt: now },
+            });
+          } else {
+            await tx.expenseGroup.delete({ where: { id: group.id } });
+          }
         }
       }
 
-      // Remove user's group memberships and erase their personal ledger.
-      // Transactions go first: they reference accounts and categories.
-      await tx.expenseGroupMember.deleteMany({ where: { userId } });
+      // Mark group memberships LEFT (preserving shared financial history) and erase personal ledger.
+      await tx.expenseGroupMember.updateMany({
+        where: { userId },
+        data: { status: 'LEFT', leftAt: now },
+      });
+      await tx.userConnection.deleteMany({
+        where: { OR: [{ userLowId: userId }, { userHighId: userId }] },
+      });
+      await tx.userBlock.deleteMany({
+        where: { OR: [{ blockerId: userId }, { blockedId: userId }] },
+      });
+      await tx.userPrivacyPreference.deleteMany({ where: { userId } });
+      await tx.notificationPreference.deleteMany({ where: { userId } });
+      await tx.notification.deleteMany({ where: { userId } });
+      await tx.personalExpenseLink.deleteMany({ where: { userId } });
       await tx.transaction.deleteMany({ where: { userId } });
       await tx.account.deleteMany({ where: { userId } });
       await tx.category.deleteMany({ where: { userId } });
@@ -2891,6 +2954,11 @@ export class AuthService {
         where: { id: userId },
         data: {
           displayName: 'Deleted Artha User',
+          username: null,
+          normalizedUsername: null,
+          bio: null,
+          phoneNumber: null,
+          upiId: null,
           email: anonymizedEmail,
           normalizedEmail: anonymizedEmail,
           passwordHash: null,
@@ -3473,6 +3541,7 @@ export class AuthService {
       displayName: user.displayName,
       email: user.email,
       phoneNumber: user.phoneNumber ?? null,
+      upiId: user.upiId ?? null,
       avatarUrl: user.avatarUrl ?? null,
       timezone: user.timezone,
       emailVerified: user.emailVerifiedAt !== null,

@@ -12,6 +12,7 @@ export interface VerifiedOAuthIdentity {
   emailVerified: boolean;
   displayName: string | null;
   avatarUrl?: string | null;
+  phoneNumber?: string | null;
 }
 
 const APPLE_JWKS_URL = new URL('https://appleid.apple.com/auth/keys');
@@ -80,6 +81,12 @@ export class OAuthVerifierService {
         throw new Error('Google identity token has expired');
       }
 
+      const phoneClaim = (payload as { phone_number?: unknown }).phone_number;
+      const phoneNumber =
+        typeof phoneClaim === 'string' && phoneClaim.trim()
+          ? phoneClaim.trim()
+          : null;
+
       return {
         provider: AuthProvider.GOOGLE,
         providerSubject: payload.sub,
@@ -87,6 +94,7 @@ export class OAuthVerifierService {
         emailVerified: payload.email_verified === true,
         displayName: payload.name?.trim() || null,
         avatarUrl: payload.picture?.trim() || null,
+        phoneNumber,
       };
     } catch (err) {
       if (err instanceof UnauthorizedException) {

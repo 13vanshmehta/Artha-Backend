@@ -14,7 +14,7 @@ import { TransformInterceptor } from './common/interceptors/transform.intercepto
 import { CorrelationIdMiddleware } from './common/middleware/correlation-id.middleware';
 import { ValidatedEnvConfig } from './config/env.validation';
 
-const MAX_REQUEST_BODY_SIZE = '100kb';
+const MAX_REQUEST_BODY_SIZE = '2mb';
 
 export function configureArthaApp(app: INestApplication): void {
   const configService = app.get(ConfigService<ValidatedEnvConfig, true>);
@@ -99,11 +99,14 @@ export function configureArthaApp(app: INestApplication): void {
       transform: true,
       transformOptions: { enableImplicitConversion: true },
       exceptionFactory: (errors: ValidationError[]) => {
-        const messages = errors.flatMap((err) =>
-          err.constraints
-            ? Object.values(err.constraints)
-            : [`Invalid ${err.property}`],
-        );
+        const collectMessages = (errs: ValidationError[]): string[] =>
+          errs.flatMap((err) => {
+            const own = err.constraints ? Object.values(err.constraints) : [];
+            const nested = err.children?.length ? collectMessages(err.children) : [];
+            const combined = [...own, ...nested];
+            return combined.length > 0 ? combined : [`Invalid ${err.property}`];
+          });
+        const messages = Array.from(new Set(collectMessages(errors)));
         return new BadRequestException({
           errorCode: 'VALIDATION_ERROR',
           message: messages.length === 1 ? messages[0] : messages,

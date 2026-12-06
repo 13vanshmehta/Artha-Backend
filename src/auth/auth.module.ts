@@ -1,6 +1,7 @@
-import { Global, Module } from '@nestjs/common';
+import { forwardRef, Global, Module } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
 import { SecurityLoggerService } from '../common/logging/security-logger.service';
+import { GroupsModule } from '../groups/groups.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { CryptoService } from './crypto.service';
@@ -11,7 +12,7 @@ import { UsersSecurityController } from './users-security.controller';
 
 @Global()
 @Module({
-  imports: [JwtModule.register({})],
+  imports: [JwtModule.register({}), forwardRef(() => GroupsModule)],
   controllers: [AuthController, UsersSecurityController],
   providers: [
     AuthService,

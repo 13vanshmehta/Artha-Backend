@@ -1,10 +1,12 @@
 import { ForbiddenException, BadRequestException } from '@nestjs/common';
-import { GroupRole, UserStatus } from '@prisma/client';
+import { GroupMemberStatus, GroupRole, UserStatus } from '@prisma/client';
 import { extractClientIp } from '../common/guards/ip-throttler.guard';
 import { redactMetadata } from '../common/logging/security-logger.service';
 import { validateEnvironment } from '../config/env.validation';
 import { GroupAuthorizationService } from '../groups/group-authorization.service';
 import { GroupsController } from '../groups/groups.controller';
+import { GroupsService } from '../groups/groups.service';
+import { SocialService } from '../social/social.service';
 import {
   buildPooledDatabaseUrl,
   PrismaService,
@@ -286,6 +288,7 @@ describe('CryptoService, Redaction, Authorization & Environment Validation (Unit
           groupId: 'group-1',
           userId: 'owner-user-id',
           role: GroupRole.OWNER,
+          status: GroupMemberStatus.ACTIVE,
         }),
         upsert: async () => ({}),
       },
@@ -296,6 +299,7 @@ describe('CryptoService, Redaction, Authorization & Environment Validation (Unit
         id: 'group-1',
         name: 'Group 1',
         currency: 'INR',
+        isArchived: false,
         createdById: 'owner-user-id',
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -304,6 +308,7 @@ describe('CryptoService, Redaction, Authorization & Environment Validation (Unit
           groupId: 'group-1',
           userId,
           role: userId === 'owner-user-id' ? GroupRole.OWNER : GroupRole.ADMIN,
+          status: GroupMemberStatus.ACTIVE,
           createdAt: new Date(),
         },
       }),
@@ -313,11 +318,17 @@ describe('CryptoService, Redaction, Authorization & Environment Validation (Unit
       sendGroupInvitationEmail: jest.fn().mockResolvedValue(undefined),
     } as unknown as MailService;
 
-    const controller = new GroupsController(
+    const mockSocialService = {
+      isBlockedEitherWay: jest.fn().mockResolvedValue(false),
+    } as unknown as SocialService;
+
+    const groupsService = new GroupsService(
       mockPrisma,
       mockAuthz,
       mockMailService,
+      mockSocialService,
     );
+    const controller = new GroupsController(groupsService);
 
     // 1. ADMIN attempting to escalate a user to OWNER must be rejected with ForbiddenException
     await expect(

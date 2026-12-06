@@ -7,11 +7,14 @@ import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
 import { CacheModule } from './common/cache/cache.module';
 import { IpAwareThrottlerGuard } from './common/guards/ip-throttler.guard';
+import { IdempotencyModule } from './common/idempotency/idempotency.module';
 import { validateEnvironment } from './config/env.validation';
+import { CollaborativeModule } from './collaborative/collaborative.module';
 import { EmailModule } from './email/email.module';
 import { GroupsModule } from './groups/groups.module';
 import { LedgerModule } from './ledger/ledger.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { SocialModule } from './social/social.module';
 
 @Module({
   imports: [
@@ -45,10 +48,13 @@ import { PrismaModule } from './prisma/prisma.module';
     ]),
     PrismaModule,
     CacheModule,
+    IdempotencyModule,
     EmailModule,
     AuthModule,
+    SocialModule,
     GroupsModule,
     LedgerModule,
+    CollaborativeModule,
   ],
   controllers: [AppController],
   providers: [

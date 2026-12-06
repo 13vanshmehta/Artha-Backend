@@ -1,6 +1,49 @@
 # AGENTS COORDINATION CHANGELOG
 This changelog documents shared milestones, schema definitions, and contract updates between Frontend and Backend engineering agents.
 
+## [2026-12-06] - Groups screen: contract alignment, People hub, settle-with-person, UPI pay, duplicate check, invite preview
+- **Author:** Backend + Frontend (Groups)
+- **Status:** Implemented & tested (backend: 94 unit, 65 e2e incl. new `groups-people.e2e-spec.ts`; frontend `GroupsContract` 17/17, Smart Settle 8/8; the 5 suites that already failed still fail for their old reasons). **Needs migration `20261206150000_user_upi_id` (additive: `User.upiId VARCHAR(100)`) on production before deploying.**
+- **Contract drift fixed.** Many Groups calls never worked against the real backend:
+  - The group balances panel always showed "All settled up" (wrong response shape).
+  - Group "Pay"/"Mark paid", "Settle up", transfer ownership, invite by person/email, add guest, invite link, insights and accepting an invite returned 400 or 404.
+  - The pending-invites banner never appeared.
+  - Everyone was treated as a plain member (no `myRole`).
+  - Guests were missing from member lists.
+  - Expense rows had no dates, names or "my share".
+  
+  `docs/GROUPS_API_CONTRACT.md` §4–7 now describes the real wire format. The client adapts in `frontend/src/api/*.ts`. The backend e2e sends the client's exact payloads, and its captured responses (`frontend/__tests__/fixtures/groupsContract.json`, regenerate with `CAPTURE_FIXTURES_DIR`) drive the frontend contract tests.
+- **Correctness:**
+  - Group and list balances no longer add different currencies together.
+  - A new expense defaults to the group's currency, not INR.
+  - Friend detail showed your whole net in each shared group as if it were owed between you and that friend. It now shows what you two owe each other.
+  - "Settle up" with a friend without picking a group booked a direct-only settlement, which created a new debt in the opposite direction. It now settles across every shared context.
+  - Invite links joined silently from a deep link and burned a use when an existing member opened them.
+  - Group pay rows recorded money with one tap and no confirmation.
+- **New:**
+  - `GET /balances/people` (net per person across groups and direct, with breakdown).
+  - `POST /balances/people/settle`: one payment settles everything with a person, using bilateral zero-cash offsets so only the net moves. It is idempotent and returns 409 `BALANCE_CHANGED` on stale numbers.
+  - Group balances now return `rawBalances` (real pairwise debts), `simplifiedBalances` (artha-opt-v2 minimum), `suggestedRepayments` and `stats`.
+  - `POST /shared-expenses/duplicate-check`.
+  - `User.upiId` via `PATCH /auth/me`.
+  - Names on settlement, activity and expense rows.
+- **Frontend:**
+  - People section on Groups home, with Pay, Request (share message with your UPI link) and Mark received.
+  - `PayPersonSheet`: opens any UPI app with the amount filled in, then asks "Did it go through?" before recording. Part payments are supported.
+  - Invite links: preview, then "Join group".
+  - "Possible duplicate" prompt before saving an expense.
+  - UPI ID field in Account → Profile.
+  - Other-currency balances shown on group cards and the group header.
+- **Shared code:** `balances/pairwise-obligations.ts` (Smart Settle now uses it too) and `settlements/post-context-settlement.ts` (Smart Settle bookings and settle-with-person).
+
+## [2026-12-06] - Smart Settle v2: proven-minimal payments, correct cross-group booking, zero-cash netting
+- **Author:** Backend + Frontend (Smart Settle)
+- **Status:** Implemented & tested (backend: 94 unit, 64 e2e; frontend Smart Settle suite 8/8). **Needs migration `20261206120000_smart_settle_v2_routing_netting` (additive) on production before deploying.**
+- **Algorithm (`artha-opt-v2`, see `backend/docs/SMART_SETTLE_ALGORITHM.md`):** exact minimum number of payments (zero-sum-partition DP, up to 20 open balances, otherwise a heuristic) instead of largest-first greedy. Pairing prefers people with shared expense history. Payments are routed through a per-group hub network so each group's books stay correct. Debts that cancel across groups become zero-cash netting.
+- **Bugs fixed:** cross-group payments were booked entirely into the first group, corrupting every group's balances. Payments could be recorded before approval. Anyone with access could confirm or reject someone else's payment. Staleness was only checked while pending, and for direct plans was computed from the viewer's side. The frontend saved plans with the launch scope instead of the scope the user had selected.
+- **API:** `strategy` on preview/plans; `POST /smart-settle/plans/:id/netting/apply`; edge `relationship`, `bookings`, `pendingConfirmations`; plan `nettingEntries`, `nettingAppliedAt`, v2 metrics; new errors `PLAN_NOT_AUTHORIZED`, `PLAN_STALE` (409), `NOT_PAYMENT_PARTY`, `NOT_PAYMENT_RECIPIENT`, `PAYMENT_ALREADY_CONFIRMED`, `NETTING_ALREADY_APPLIED`, `NO_NETTING`.
+- **Frontend:** strategy picker with payment counts, "fewest possible" proof card, "Your part" summary, relationship chips, per-group "This payment clears" breakdown, netting card with apply, and recipient confirm / not-received buttons (previously there was no way to confirm in the app).
+
 ## [2026-12-05] - No "Other" category
 - **Author:** Backend Engineering Agent
 - **Status:** Implemented & tested. Needs migration `20261205180000_remove_other_categories` (archives `expense.other` and `income.other`; history keeps them).
@@ -73,3 +116,30 @@ This changelog documents shared milestones, schema definitions, and contract upd
   - **Add Account Flow:** Added `+ Add Account` trigger on every account selector. Allows creating real accounts via `POST /accounts` on the backend, automatically invalidates accounts query, and auto-selects newly created account.
   - **Backend Support:** Added `reason` as an alias for `note` (required for ADJUSTMENT) and `initialBalanceMinor` alias for `openingBalanceMinor`. Sanitizes `accountId` as `sourceAccountId` for Expense/Transfer and `destinationAccountId` for Income/Refund.
   - **Verification:** 11 frontend test suites (96 tests passing), 6 backend test suites (59 tests passing), 0 TypeScript errors.
+
+
+## [2026-12-05] - Release 2: Social Identity, Mutual Connections, Groups & Collaborative Expense Tracker (Contract 2.0.0)
+- **Author:** Backend Engineering Agent
+- **Status:** Implemented, migrated (`20261205233500_release2_collaborative_groups_and_social`), and verified.
+- **Database Changes:**
+  - Added `username`, `normalizedUsername`, `bio`, `usernameUpdatedAt` to `User`.
+  - Extended `ExpenseGroup` (`description`, `category`, `imageUrl`, `simplifyDebts`, `allowMemberInvites`, `allowMemberExpenseEdit`, `isArchived`, `archivedAt`, `deletedAt`, `version`) and `ExpenseGroupMember` (`status`, `leftAt`, `removedById`, `updatedAt`).
+  - Added `UserPrivacyPreference`, `UserConnection`, `UserBlock`, `GuestIdentity`, `GroupInvitation`, `SharedExpense`, `ExpensePayer`, `ExpenseSplit`, `ExpenseItem`, `ExpenseItemAllocation`, `ExpenseAttachment`, `ExpenseComment`, `Settlement`, `CollaborativeLedgerEntry`, `BalanceProjection`, `ActivityEvent`, `Notification`, `NotificationPreference`, `RecurringExpense`, `PersonalExpenseLink`, `IdempotencyRecord` with PostgreSQL `CHECK` constraints and composite indexes.
+- **Implemented Modules & Features:**
+  - **SocialModule (`src/social/`):** Case-insensitive unique usernames with reserved list & 14-day cooldown, privacy preferences, paginated discovery, public profiles with QR/share links, canonical mutual connections with deterministic cross-request auto-accept, and blocking.
+  - **GroupsModule (`src/groups/`):** Full group lifecycle (settings, role changes, ownership transfer, leave/remove with zero-balance enforcement, archive/restore, history-preserving delete), expiring cryptographic invitations, guest members, and transactional verified guest-to-user claiming.
+  - **CollaborativeModule (`src/collaborative/`):**
+    - Pure deterministic `SplitEngine` (`EQUAL`, `EXACT`, `PERCENTAGE`, `SHARES`, `ADJUSTMENT`, `ITEMIZED` with tax/tip/service/discount).
+    - Append-only `CollaborativeLedgerEntry` with zero-sum invariant and reconcilable `BalanceProjection`.
+    - `BalancesService` + `simplifyDebts` per currency, `SettlementsService` with over-settlement protection and reversal, `ActivityNotificationsService` with rate-limited reminders, `PetIntegrationService` (preventing consumption double-counting), `RecurringExpensesService`, `ExtrasService` (comments, private receipt attachments, summary reports, CSV export).
+  - **Account Deletion Preservation:** Updated `AuthService.deleteAccount` to preserve shared financial history and anonymize social identity fields.
+
+
+## [2026-12-05] - Release 2: Explainable Debt Optimization & Smart Settle Engine (Contract 2.1.0)
+- **Author:** Backend Engineering Agent
+- **Status:** Implemented, migrated (`20261205234500_smart_settle_engine`), and verified.
+- **Database Changes:**
+  - Added `DebtOptimizationPlan`, `OptimizedPaymentInstruction`, `ObligationAllocation`, `SettlementPlanApproval`, `SmartSettlePaymentLink`, and `OptimizationAuditEvent` with PostgreSQL `CHECK` constraints.
+- **Implemented Features (`src/collaborative/smart-settle/`):**
+  - **Optimization Engine (`optimization-engine.ts`):** Deterministic `DIRECT_NETTING`, `CIRCULAR_DEBT_CANCELLATION`, chain compression with BFS path decomposition, residual debtor-creditor matching, full calculation provenance (`transformationSteps`, `chainSteps`, `beforeBalances`/`afterBalances`, `authorizedExpenseRefs`), and metrics.
+  - **SmartSettleService (`smart-settle.service.ts`):** Read-only `preview` and `simulate`, persistent versioned plans with `sourceRevisionHash` staleness detection, participant authorization lifecycle, idempotent settlement recording & confirmation/reversal, cross-group scope support, and immutable `OptimizationAuditEvent` trail.

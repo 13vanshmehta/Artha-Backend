@@ -3,7 +3,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { ExpenseGroup, ExpenseGroupMember, GroupRole } from '@prisma/client';
+import {
+  ExpenseGroup,
+  ExpenseGroupMember,
+  GroupMemberStatus,
+  GroupRole,
+} from '@prisma/client';
 import { SecurityLoggerService } from '../common/logging/security-logger.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -29,12 +34,12 @@ export class GroupAuthorizationService {
       where: { id: groupId },
       include: {
         members: {
-          where: { userId },
+          where: { userId, status: GroupMemberStatus.ACTIVE },
         },
       },
     });
 
-    if (!group) {
+    if (!group || group.deletedAt !== null) {
       throw new NotFoundException({
         errorCode: 'GROUP_NOT_FOUND',
         message: 'Expense group not found.',

@@ -83,21 +83,27 @@ enum EmailChallengePurpose {
 }
 
 model User {
-  id              String     @id @default(uuid()) @db.Uuid
-  displayName     String
-  email           String
-  normalizedEmail String     @unique
-  phoneNumber     String?
+  id                 String     @id @default(uuid()) @db.Uuid
+  displayName        String
+  username           String?    @db.VarChar(30)
+  normalizedUsername String?    @unique @db.VarChar(30)
+  bio                String?    @db.VarChar(200)
+  usernameUpdatedAt  DateTime?  @db.Timestamptz(3)
+  email              String
+  normalizedEmail    String     @unique
+  phoneNumber        String?
+  /// UPI VPA (e.g. name@okhdfc). Shown only to people the user has a balance with, to pay them.
+  upiId              String?    @db.VarChar(100)
   /// IANA zone that defines "today", "this month", etc. for this user's data.
-  timezone        String     @default("Asia/Kolkata")
-  emailVerifiedAt DateTime?
-  passwordHash    String?
-  avatarUrl       String?
-  isActive        Boolean    @default(true)
-  status          UserStatus @default(UNVERIFIED)
-  createdAt       DateTime   @default(now())
-  updatedAt       DateTime   @updatedAt
-  deletedAt       DateTime?
+  timezone           String     @default("Asia/Kolkata")
+  emailVerifiedAt    DateTime?
+  passwordHash       String?
+  avatarUrl          String?
+  isActive           Boolean    @default(true)
+  status             UserStatus @default(UNVERIFIED)
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+  deletedAt          DateTime?
 
   identities                  AuthIdentity[]
   sessions                    AuthSession[]
@@ -105,6 +111,8 @@ model User {
   passwordResetChallenges     PasswordResetChallenge[]
   securityEvents              SecurityEvent[]
   securityPreference          UserSecurityPreference?
+  privacyPreference           UserPrivacyPreference?
+  notificationPreference      NotificationPreference?
   accounts                    Account[]
   categories                  Category[]
   transactions                Transaction[]
@@ -112,10 +120,17 @@ model User {
   hiddenCategories            UserHiddenCategory[]
   groupMemberships            ExpenseGroupMember[]
   createdGroups               ExpenseGroup[]               @relation("GroupCreator")
+  connectionsLow              UserConnection[]             @relation("ConnectionLow")
+  connectionsHigh             UserConnection[]             @relation("ConnectionHigh")
+  blocksInitiated             UserBlock[]                  @relation("Blocker")
+  blocksReceived              UserBlock[]                  @relation("Blocked")
+  notifications               Notification[]
 
   @@index([status])
   @@index([isActive])
   @@index([createdAt])
+  @@index([displayName])
+  @@index([phoneNumber])
 }
 
 model UserSecurityPreference {
@@ -248,31 +263,52 @@ model SecurityEvent {
 }
 
 model ExpenseGroup {
-  id          String   @id @default(uuid()) @db.Uuid
-  name        String
-  currency    String   @default("INR")
-  createdById String   @db.Uuid
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id                     String        @id @default(uuid()) @db.Uuid
+  name                   String        @db.VarChar(80)
+  description            String?       @db.VarChar(300)
+  category               GroupCategory @default(OTHER)
+  imageUrl               String?       @db.Text
+  currency               String        @default("INR") @db.Char(3)
+  simplifyDebts          Boolean       @default(false)
+  allowMemberInvites     Boolean       @default(true)
+  allowMemberExpenseEdit Boolean       @default(true)
+  isArchived             Boolean       @default(false)
+  archivedAt             DateTime?     @db.Timestamptz(3)
+  deletedAt              DateTime?     @db.Timestamptz(3)
+  version                Int           @default(1)
+  createdById            String        @db.Uuid
+  createdAt              DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime      @updatedAt @db.Timestamptz(3)
 
-  createdBy User                 @relation("GroupCreator", fields: [createdById], references: [id], onDelete: Cascade)
-  members   ExpenseGroupMember[]
+  createdBy         User                 @relation("GroupCreator", fields: [createdById], references: [id], onDelete: NoAction)
+  members           ExpenseGroupMember[]
+  invitations       GroupInvitation[]
+  guests            GuestIdentity[]
+  expenses          SharedExpense[]
+  settlements       Settlement[]
+  recurringExpenses RecurringExpense[]
 
   @@index([createdById])
+  @@index([isArchived, deletedAt])
 }
 
 model ExpenseGroupMember {
-  id        String    @id @default(uuid()) @db.Uuid
-  groupId   String    @db.Uuid
-  userId    String    @db.Uuid
-  role      GroupRole @default(MEMBER)
-  createdAt DateTime  @default(now())
+  id          String            @id @default(uuid()) @db.Uuid
+  groupId     String            @db.Uuid
+  userId      String            @db.Uuid
+  role        GroupRole         @default(MEMBER)
+  status      GroupMemberStatus @default(ACTIVE)
+  leftAt      DateTime?         @db.Timestamptz(3)
+  removedById String?           @db.Uuid
+  createdAt   DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime          @default(now()) @updatedAt @db.Timestamptz(3)
 
   group ExpenseGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
-  user  User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user  User         @relation(fields: [userId], references: [id], onDelete: NoAction)
 
   @@unique([groupId, userId])
-  @@index([userId])
+  @@index([userId, status])
+  @@index([groupId, status])
 }
 
 // ---------------------------------------------------------------------------
@@ -424,4 +460,732 @@ model Transaction {
   @@index([relatedTransactionId])
   /// Instrument filter and archive checks.
   @@index([paymentInstrumentId])
+}
+
+
+// ---------------------------------------------------------------------------
+// Release 2: Social Identity, Mutual Connections, Groups & Collaborative Ledger
+// ---------------------------------------------------------------------------
+
+enum ConnectionStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+  CANCELLED
+}
+
+enum ConnectionRequestPolicy {
+  EVERYONE
+  MUTUAL_CONNECTIONS
+  NOBODY
+}
+
+enum ConnectionPolicy {
+  CONNECTIONS_ONLY
+  ANYONE
+}
+
+enum GroupCategory {
+  TRIP
+  HOME
+  COUPLE
+  EVENT
+  PROJECT
+  FRIENDS
+  OTHER
+}
+
+enum GroupMemberStatus {
+  ACTIVE
+  LEFT
+  REMOVED
+}
+
+enum InvitationChannel {
+  IN_APP
+  LINK
+  EMAIL
+  PHONE
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+  REVOKED
+  EXPIRED
+}
+
+enum SharedExpenseContext {
+  GROUP
+  DIRECT
+}
+
+enum SplitMethod {
+  EQUAL
+  EXACT
+  PERCENTAGE
+  SHARES
+  ADJUSTMENT
+  ITEMIZED
+}
+
+enum AdditionalChargeAllocation {
+  PROPORTIONAL
+  EQUAL
+  EXPLICIT
+}
+
+enum SettlementStatus {
+  COMPLETED
+  REVERSED
+}
+
+enum LedgerEntryType {
+  EXPENSE_POSTING
+  EXPENSE_REVERSAL
+  EXPENSE_REPLACEMENT
+  SETTLEMENT_POSTING
+  SETTLEMENT_REVERSAL
+}
+
+enum ActivityEventType {
+  GROUP_CREATED
+  GROUP_UPDATED
+  GROUP_ARCHIVED
+  GROUP_RESTORED
+  GROUP_OWNERSHIP_TRANSFERRED
+  MEMBER_ADDED
+  MEMBER_LEFT
+  MEMBER_REMOVED
+  MEMBER_ROLE_CHANGED
+  INVITATION_SENT
+  INVITATION_ACCEPTED
+  INVITATION_REVOKED
+  GUEST_CLAIMED
+  CONNECTION_REQUESTED
+  CONNECTION_ACCEPTED
+  EXPENSE_CREATED
+  EXPENSE_UPDATED
+  EXPENSE_DELETED
+  EXPENSE_RESTORED
+  SETTLEMENT_CREATED
+  SETTLEMENT_REVERSED
+  COMMENT_ADDED
+  PAYMENT_REMINDER_SENT
+}
+
+enum NotificationType {
+  CONNECTION_REQUEST
+  CONNECTION_ACCEPTED
+  GROUP_INVITATION
+  GROUP_MEMBER_ADDED
+  EXPENSE_CREATED
+  EXPENSE_UPDATED
+  EXPENSE_DELETED
+  SETTLEMENT_CREATED
+  SETTLEMENT_REVERSED
+  EXPENSE_COMMENT
+  PAYMENT_REMINDER
+  RECURRING_EXPENSE_CREATED
+}
+
+enum RecurrenceFrequency {
+  DAILY
+  WEEKLY
+  BIWEEKLY
+  MONTHLY
+  YEARLY
+}
+
+enum RecurringStatus {
+  ACTIVE
+  PAUSED
+  COMPLETED
+  INVALID
+}
+
+enum PersonalLinkRole {
+  OUTFLOW_PAID
+  PERSONAL_SHARE
+  SETTLEMENT_PAID
+  SETTLEMENT_RECEIVED
+}
+
+model UserPrivacyPreference {
+  userId                   String                  @id @db.Uuid
+  discoverableByUsername   Boolean                 @default(true)
+  discoverableByDisplayName Boolean                @default(true)
+  discoverableByEmail      Boolean                 @default(false)
+  discoverableByPhone      Boolean                 @default(false)
+  connectionRequestPolicy  ConnectionRequestPolicy @default(EVERYONE)
+  allowDirectExpensesFrom  ConnectionPolicy        @default(CONNECTIONS_ONLY)
+  createdAt                DateTime                @default(now()) @db.Timestamptz(3)
+  updatedAt                DateTime                @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model UserConnection {
+  id          String           @id @default(uuid()) @db.Uuid
+  userLowId   String           @db.Uuid
+  userHighId  String           @db.Uuid
+  requesterId String           @db.Uuid
+  recipientId String           @db.Uuid
+  status      ConnectionStatus @default(PENDING)
+  respondedAt DateTime?        @db.Timestamptz(3)
+  createdAt   DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime         @updatedAt @db.Timestamptz(3)
+
+  userLow  User @relation("ConnectionLow", fields: [userLowId], references: [id], onDelete: Cascade)
+  userHigh User @relation("ConnectionHigh", fields: [userHighId], references: [id], onDelete: Cascade)
+
+  @@unique([userLowId, userHighId])
+  @@index([requesterId, status])
+  @@index([recipientId, status])
+}
+
+model UserBlock {
+  id        String   @id @default(uuid()) @db.Uuid
+  blockerId String   @db.Uuid
+  blockedId String   @db.Uuid
+  reason    String?  @db.VarChar(200)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  blocker User @relation("Blocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("Blocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@unique([blockerId, blockedId])
+  @@index([blockedId])
+}
+
+model GuestIdentity {
+  id              String    @id @default(uuid()) @db.Uuid
+  groupId         String?   @db.Uuid
+  createdById     String    @db.Uuid
+  displayName     String    @db.VarChar(80)
+  email           String?   @db.VarChar(255)
+  normalizedEmail String?   @db.VarChar(255)
+  phoneNumber     String?   @db.VarChar(32)
+  claimedByUserId String?   @db.Uuid
+  claimedAt       DateTime? @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(3)
+
+  group ExpenseGroup? @relation(fields: [groupId], references: [id], onDelete: SetNull)
+
+  @@index([groupId])
+  @@index([normalizedEmail])
+  @@index([claimedByUserId])
+}
+
+model GroupInvitation {
+  id                     String            @id @default(uuid()) @db.Uuid
+  groupId                String            @db.Uuid
+  inviterId              String            @db.Uuid
+  inviteeUserId          String?           @db.Uuid
+  guestIdentityId        String?           @db.Uuid
+  inviteeEmail           String?           @db.VarChar(255)
+  normalizedInviteeEmail String?           @db.VarChar(255)
+  inviteePhone           String?           @db.VarChar(32)
+  channel                InvitationChannel @default(IN_APP)
+  role                   GroupRole         @default(MEMBER)
+  tokenHash              String?           @unique @db.Char(64)
+  status                 InvitationStatus  @default(PENDING)
+  maxUses                Int               @default(1)
+  useCount               Int               @default(0)
+  expiresAt              DateTime          @db.Timestamptz(3)
+  respondedAt            DateTime?         @db.Timestamptz(3)
+  createdAt              DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime          @updatedAt @db.Timestamptz(3)
+
+  group ExpenseGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@index([groupId, status])
+  @@index([inviteeUserId, status])
+  @@index([normalizedInviteeEmail, status])
+  @@index([expiresAt])
+}
+
+model SharedExpense {
+  id                         String                     @id @default(uuid()) @db.Uuid
+  context                    SharedExpenseContext
+  groupId                    String?                    @db.Uuid
+  directPairKey              String?                    @db.VarChar(80)
+  createdById                String                     @db.Uuid
+  title                      String                     @db.VarChar(120)
+  description                String?                    @db.VarChar(500)
+  notes                      String?                    @db.VarChar(1000)
+  totalAmountMinor           BigInt
+  currency                   String                     @db.Char(3)
+  expenseDate                DateTime                   @db.Timestamptz(3)
+  categoryKey                String?                    @db.VarChar(64)
+  splitMethod                SplitMethod
+  additionalChargeAllocation AdditionalChargeAllocation @default(PROPORTIONAL)
+  taxMinor                   BigInt                     @default(0)
+  tipMinor                   BigInt                     @default(0)
+  serviceChargeMinor         BigInt                     @default(0)
+  discountMinor              BigInt                     @default(0)
+  recurringExpenseId         String?                    @db.Uuid
+  version                    Int                        @default(1)
+  isDeleted                  Boolean                    @default(false)
+  deletedAt                  DateTime?                  @db.Timestamptz(3)
+  deletedById                String?                    @db.Uuid
+  createdAt                  DateTime                   @default(now()) @db.Timestamptz(3)
+  updatedAt                  DateTime                   @updatedAt @db.Timestamptz(3)
+
+  group       ExpenseGroup?       @relation(fields: [groupId], references: [id], onDelete: NoAction)
+  payers      ExpensePayer[]
+  splits      ExpenseSplit[]
+  items       ExpenseItem[]
+  attachments ExpenseAttachment[]
+  comments    ExpenseComment[]
+
+  @@index([groupId, isDeleted, expenseDate(sort: Desc)])
+  @@index([directPairKey, isDeleted, expenseDate(sort: Desc)])
+  @@index([createdById, expenseDate(sort: Desc)])
+}
+
+model ExpensePayer {
+  id              String  @id @default(uuid()) @db.Uuid
+  expenseId       String  @db.Uuid
+  userId          String? @db.Uuid
+  guestIdentityId String? @db.Uuid
+  participantKey  String  @db.VarChar(40)
+  paidAmountMinor BigInt
+
+  expense SharedExpense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+
+  @@unique([expenseId, participantKey])
+  @@index([userId])
+  @@index([guestIdentityId])
+}
+
+model ExpenseSplit {
+  id               String  @id @default(uuid()) @db.Uuid
+  expenseId        String  @db.Uuid
+  userId           String? @db.Uuid
+  guestIdentityId  String? @db.Uuid
+  participantKey   String  @db.VarChar(40)
+  owedAmountMinor  BigInt
+  exactAmountMinor BigInt?
+  /// Percentage scaled by 10,000 (100% = 1_000_000, 33.3333% = 333_333).
+  percentageScaled Int?
+  shares           Int?
+  adjustmentMinor  BigInt?
+
+  expense SharedExpense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+
+  @@unique([expenseId, participantKey])
+  @@index([userId])
+  @@index([guestIdentityId])
+}
+
+model ExpenseItem {
+  id              String @id @default(uuid()) @db.Uuid
+  expenseId       String @db.Uuid
+  name            String @db.VarChar(120)
+  unitPriceMinor  BigInt
+  quantity        Int    @default(1)
+  totalPriceMinor BigInt
+  sortOrder       Int    @default(0)
+
+  expense     SharedExpense           @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+  allocations ExpenseItemAllocation[]
+
+  @@index([expenseId, sortOrder])
+}
+
+model ExpenseItemAllocation {
+  id              String  @id @default(uuid()) @db.Uuid
+  itemId          String  @db.Uuid
+  userId          String? @db.Uuid
+  guestIdentityId String? @db.Uuid
+  participantKey  String  @db.VarChar(40)
+  shares          Int     @default(1)
+  allocatedMinor  BigInt
+
+  item ExpenseItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, participantKey])
+}
+
+model ExpenseAttachment {
+  id           String   @id @default(uuid()) @db.Uuid
+  expenseId    String   @db.Uuid
+  uploadedById String   @db.Uuid
+  fileName     String   @db.VarChar(255)
+  mimeType     String   @db.VarChar(100)
+  sizeBytes    Int
+  storageKey   String   @db.VarChar(500)
+  sha256       String   @db.Char(64)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  expense SharedExpense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+
+  @@index([expenseId])
+}
+
+model ExpenseComment {
+  id        String   @id @default(uuid()) @db.Uuid
+  expenseId String   @db.Uuid
+  authorId  String   @db.Uuid
+  body      String   @db.VarChar(1000)
+  isDeleted Boolean  @default(false)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  expense SharedExpense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+
+  @@index([expenseId, createdAt])
+}
+
+model Settlement {
+  id               String               @id @default(uuid()) @db.Uuid
+  context          SharedExpenseContext
+  groupId          String?              @db.Uuid
+  directPairKey    String?              @db.VarChar(80)
+  payerUserId      String?              @db.Uuid
+  payerGuestId     String?              @db.Uuid
+  payerKey         String               @db.VarChar(40)
+  recipientUserId  String?              @db.Uuid
+  recipientGuestId String?              @db.Uuid
+  recipientKey     String               @db.VarChar(40)
+  createdById      String               @db.Uuid
+  amountMinor      BigInt
+  currency         String               @db.Char(3)
+  settledAt        DateTime             @db.Timestamptz(3)
+  paymentMethod    PaymentMethod        @default(OTHER)
+  notes            String?              @db.VarChar(500)
+  proofStorageKey  String?              @db.VarChar(500)
+  status           SettlementStatus     @default(COMPLETED)
+  reversedAt       DateTime?            @db.Timestamptz(3)
+  reversedById     String?              @db.Uuid
+  reversalReason   String?              @db.VarChar(300)
+  version          Int                  @default(1)
+  createdAt        DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime             @updatedAt @db.Timestamptz(3)
+
+  group ExpenseGroup? @relation(fields: [groupId], references: [id], onDelete: NoAction)
+
+  @@index([groupId, settledAt(sort: Desc)])
+  @@index([directPairKey, settledAt(sort: Desc)])
+  @@index([payerUserId])
+  @@index([recipientUserId])
+}
+
+model CollaborativeLedgerEntry {
+  id              String               @id @default(uuid()) @db.Uuid
+  entryType       LedgerEntryType
+  context         SharedExpenseContext
+  contextKey      String               @db.VarChar(90)
+  groupId         String?              @db.Uuid
+  directPairKey   String?              @db.VarChar(80)
+  expenseId       String?              @db.Uuid
+  settlementId    String?              @db.Uuid
+  actorId         String               @db.Uuid
+  userId          String?              @db.Uuid
+  guestIdentityId String?              @db.Uuid
+  participantKey  String               @db.VarChar(40)
+  currency        String               @db.Char(3)
+  deltaMinor      BigInt
+  idempotencyKey  String?              @db.VarChar(120)
+  auditRef        String               @db.VarChar(120)
+  createdAt       DateTime             @default(now()) @db.Timestamptz(3)
+
+  @@index([contextKey, currency, participantKey])
+  @@index([participantKey, currency])
+  @@index([expenseId])
+  @@index([settlementId])
+}
+
+model BalanceProjection {
+  id              String               @id @default(uuid()) @db.Uuid
+  context         SharedExpenseContext
+  contextKey      String               @db.VarChar(90)
+  groupId         String?              @db.Uuid
+  directPairKey   String?              @db.VarChar(80)
+  userId          String?              @db.Uuid
+  guestIdentityId String?              @db.Uuid
+  participantKey  String               @db.VarChar(40)
+  currency        String               @db.Char(3)
+  netBalanceMinor BigInt
+  updatedAt       DateTime             @updatedAt @db.Timestamptz(3)
+
+  @@unique([contextKey, currency, participantKey])
+  @@index([participantKey, currency])
+  @@index([groupId, currency])
+}
+
+model ActivityEvent {
+  id           String            @id @default(uuid()) @db.Uuid
+  eventType    ActivityEventType
+  actorId      String            @db.Uuid
+  groupId      String?           @db.Uuid
+  expenseId    String?           @db.Uuid
+  settlementId String?           @db.Uuid
+  targetUserId String?           @db.Uuid
+  summary      String            @db.VarChar(255)
+  metadata     Json?
+  createdAt    DateTime          @default(now()) @db.Timestamptz(3)
+
+  @@index([groupId, createdAt(sort: Desc)])
+  @@index([actorId, createdAt(sort: Desc)])
+  @@index([targetUserId, createdAt(sort: Desc)])
+}
+
+model Notification {
+  id        String           @id @default(uuid()) @db.Uuid
+  userId    String           @db.Uuid
+  type      NotificationType
+  title     String           @db.VarChar(140)
+  body      String           @db.VarChar(400)
+  deepLink  String?          @db.VarChar(255)
+  dedupeKey String?          @db.VarChar(160)
+  metadata  Json?
+  isRead    Boolean          @default(false)
+  readAt    DateTime?        @db.Timestamptz(3)
+  createdAt DateTime         @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, isRead, createdAt(sort: Desc)])
+}
+
+model NotificationPreference {
+  userId           String   @id @db.Uuid
+  inAppEnabled     Boolean  @default(true)
+  emailExpenses    Boolean  @default(true)
+  emailSettlements Boolean  @default(true)
+  emailInvitations Boolean  @default(true)
+  emailReminders   Boolean  @default(true)
+  emailConnections Boolean  @default(true)
+  updatedAt        DateTime @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model RecurringExpense {
+  id               String               @id @default(uuid()) @db.Uuid
+  context          SharedExpenseContext
+  groupId          String?              @db.Uuid
+  directPairKey    String?              @db.VarChar(80)
+  createdById      String               @db.Uuid
+  title            String               @db.VarChar(120)
+  description      String?              @db.VarChar(500)
+  totalAmountMinor BigInt
+  currency         String               @db.Char(3)
+  categoryKey      String?              @db.VarChar(64)
+  splitMethod      SplitMethod
+  frequency        RecurrenceFrequency
+  timezone         String               @default("Asia/Kolkata")
+  startDate        DateTime             @db.Timestamptz(3)
+  endDate          DateTime?            @db.Timestamptz(3)
+  nextExecutionAt  DateTime             @db.Timestamptz(3)
+  lastExecutedAt   DateTime?            @db.Timestamptz(3)
+  status           RecurringStatus      @default(ACTIVE)
+  templatePayload  Json
+  createdAt        DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime             @updatedAt @db.Timestamptz(3)
+
+  group ExpenseGroup? @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextExecutionAt])
+  @@index([groupId])
+}
+
+model PersonalExpenseLink {
+  id              String           @id @default(uuid()) @db.Uuid
+  userId          String           @db.Uuid
+  transactionId   String           @db.Uuid
+  sharedExpenseId String?          @db.Uuid
+  settlementId    String?          @db.Uuid
+  linkRole        PersonalLinkRole
+  createdAt       DateTime         @default(now()) @db.Timestamptz(3)
+
+  @@unique([userId, transactionId])
+  @@unique([userId, sharedExpenseId, linkRole])
+  @@unique([userId, settlementId, linkRole])
+  @@index([sharedExpenseId])
+  @@index([settlementId])
+}
+
+model IdempotencyRecord {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @db.Uuid
+  operation      String   @db.VarChar(80)
+  idempotencyKey String   @db.VarChar(120)
+  requestHash    String   @db.Char(64)
+  statusCode     Int
+  responseBody   Json
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt      DateTime @db.Timestamptz(3)
+
+  @@unique([userId, operation, idempotencyKey])
+  @@index([expiresAt])
+}
+
+
+// ---------------------------------------------------------------------------
+// Release 2: Explainable Debt Optimization & Smart Settle Engine
+// ---------------------------------------------------------------------------
+
+enum SmartSettleScopeType {
+  GROUP
+  FRIEND_DIRECT
+  SELECTED_GROUPS
+  CROSS_GROUP
+}
+
+enum SmartSettlePlanStatus {
+  PREVIEW
+  PENDING_AUTHORIZATION
+  READY
+  IN_PROGRESS
+  PARTIALLY_COMPLETED
+  COMPLETED
+  EXPIRED
+  INVALIDATED
+  CANCELLED
+}
+
+enum SmartSettleEdgeStatus {
+  PROPOSED
+  AUTHORIZED
+  REPORTED
+  CONFIRMED
+  REVERSED
+}
+
+enum SmartSettleApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model DebtOptimizationPlan {
+  id                 String                @id @default(uuid()) @db.Uuid
+  version            Int                   @default(1)
+  status             SmartSettlePlanStatus @default(PENDING_AUTHORIZATION)
+  scopeType          SmartSettleScopeType
+  scopeLabel         String                @db.VarChar(120)
+  groupIds           String[]              @db.Uuid
+  friendUserId       String?               @db.Uuid
+  currency           String                @db.Char(3)
+  algorithmVersion   String                @default("artha-opt-v1") @db.VarChar(32)
+  sourceRevisionHash String                @db.Char(64)
+  snapshotHash       String                @db.Char(64)
+  createdById        String                @db.Uuid
+  invalidationReason String?               @db.VarChar(300)
+  expiresAt          DateTime?             @db.Timestamptz(3)
+  snapshotPayload    Json
+  /// MIN_TRANSFERS (default) or DIRECT_ONLY.
+  strategy             String                @default("MIN_TRANSFERS") @db.VarChar(20)
+  /// When the zero-cash cross-group netting entries were booked.
+  nettingAppliedAt     DateTime?             @db.Timestamptz(3)
+  nettingSettlementIds String[]              @default([]) @db.Uuid
+  createdAt          DateTime              @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime              @updatedAt @db.Timestamptz(3)
+
+  instructions OptimizedPaymentInstruction[]
+  approvals    SettlementPlanApproval[]
+  auditEvents  OptimizationAuditEvent[]
+
+  @@index([createdById, createdAt(sort: Desc)])
+  @@index([status])
+}
+
+model OptimizedPaymentInstruction {
+  id                      String                @id @default(uuid()) @db.Uuid
+  planId                  String                @db.Uuid
+  edgeId                  String                @db.VarChar(80)
+  fromParticipantKey      String                @db.VarChar(40)
+  fromUserId              String?               @db.Uuid
+  fromGuestId             String?               @db.Uuid
+  fromDisplayName         String                @db.VarChar(80)
+  toParticipantKey        String                @db.VarChar(40)
+  toUserId                String?               @db.Uuid
+  toGuestId               String?               @db.Uuid
+  toDisplayName           String                @db.VarChar(80)
+  amountMinor             BigInt
+  remainingAmountMinor    BigInt
+  currency                String                @db.Char(3)
+  status                  SmartSettleEdgeStatus @default(PROPOSED)
+  explanationPayload      Json
+  supportingObligationIds String[]
+
+  plan            DebtOptimizationPlan     @relation(fields: [planId], references: [id], onDelete: Cascade)
+  allocations     ObligationAllocation[]
+  settlementLinks SmartSettlePaymentLink[]
+
+  @@unique([planId, edgeId])
+  @@index([planId])
+}
+
+model ObligationAllocation {
+  id                      String @id @default(uuid()) @db.Uuid
+  instructionId           String @db.Uuid
+  obligationId            String @db.VarChar(120)
+  contextKey              String @db.VarChar(90)
+  fromParticipantKey      String @db.VarChar(40)
+  toParticipantKey        String @db.VarChar(40)
+  originalObligationMinor BigInt
+  allocatedMinor          BigInt
+  remainingAfterMinor     BigInt
+
+  instruction OptimizedPaymentInstruction @relation(fields: [instructionId], references: [id], onDelete: Cascade)
+
+  @@index([instructionId])
+  @@index([obligationId])
+}
+
+model SettlementPlanApproval {
+  id          String                    @id @default(uuid()) @db.Uuid
+  planId      String                    @db.Uuid
+  userId      String                    @db.Uuid
+  displayName String                    @db.VarChar(80)
+  status      SmartSettleApprovalStatus @default(PENDING)
+  comment     String?                   @db.VarChar(300)
+  respondedAt DateTime?                 @db.Timestamptz(3)
+
+  plan DebtOptimizationPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@unique([planId, userId])
+}
+
+model SmartSettlePaymentLink {
+  id            String    @id @default(uuid()) @db.Uuid
+  planId        String    @db.Uuid
+  instructionId String    @db.Uuid
+  settlementId  String    @db.Uuid
+  /// All per-context settlements created by one recorded payment share a batch.
+  batchId       String?   @db.Uuid
+  /// Amount of the plan instruction this payment covers (same on every link of a batch).
+  amountMinor   BigInt
+  confirmed     Boolean   @default(false)
+  confirmedAt   DateTime? @db.Timestamptz(3)
+  confirmedById String?   @db.Uuid
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+
+  instruction OptimizedPaymentInstruction @relation(fields: [instructionId], references: [id], onDelete: Cascade)
+
+  @@unique([settlementId])
+  @@index([planId])
+  @@index([batchId])
+}
+
+model OptimizationAuditEvent {
+  id               String   @id @default(uuid()) @db.Uuid
+  planId           String   @db.Uuid
+  action           String   @db.VarChar(64)
+  actorId          String   @db.Uuid
+  actorDisplayName String   @db.VarChar(80)
+  details          String   @db.VarChar(500)
+  metadata         Json?
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  plan DebtOptimizationPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@index([planId, createdAt(sort: Asc)])
 }

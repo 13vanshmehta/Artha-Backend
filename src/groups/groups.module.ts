@@ -1,14 +1,25 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
+import { AuthModule } from '../auth/auth.module';
 import { GroupAuthorizationService } from './group-authorization.service';
 import { GroupsController } from './groups.controller';
+import { GroupsService } from './groups.service';
+import { GuestReconciliationService } from './guest-reconciliation.service';
+import { InvitationsController } from './invitations.controller';
+import { InvitationsService } from './invitations.service';
 
-/**
- * Collaborative groups and membership. Shared group expenses are not part of
- * Phase 1; personal money lives in the LedgerModule.
- */
 @Module({
-  controllers: [GroupsController],
-  providers: [GroupAuthorizationService],
-  exports: [GroupAuthorizationService],
+  imports: [forwardRef(() => AuthModule)],
+  controllers: [GroupsController, InvitationsController],
+  providers: [
+    GroupAuthorizationService,
+    GroupsService,
+    GuestReconciliationService,
+    InvitationsService,
+  ],
+  exports: [
+    GroupAuthorizationService,
+    GroupsService,
+    GuestReconciliationService,
+  ],
 })
 export class GroupsModule {}

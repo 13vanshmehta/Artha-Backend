@@ -13,6 +13,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 
 const trimString = ({ value }: { value: unknown }) =>
@@ -324,6 +325,20 @@ export class UpdateProfileDto {
   @IsString()
   @IsOptional()
   phoneNumber?: string;
+
+  @ApiPropertyOptional({
+    example: 'vansh@okhdfcbank',
+    description: 'UPI ID (VPA) friends can pay you at. Empty string removes it.',
+  })
+  @Transform(trimString)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  @ValidateIf((o: { upiId?: string }) => o.upiId !== '')
+  @Matches(/^[a-zA-Z0-9][a-zA-Z0-9._-]{1,255}@[a-zA-Z][a-zA-Z0-9.-]{1,63}$/, {
+    message: 'Enter a valid UPI ID, like name@bank.',
+  })
+  upiId?: string;
 
   @ApiPropertyOptional({
     example: 'Asia/Kolkata',

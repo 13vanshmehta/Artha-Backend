@@ -182,3 +182,126 @@ Built-in defaults are deliberately broad. EXPENSE: Food & Dining, Transport, Sho
 | `src/data/mockData.ts` | `GET /home`, `GET /transactions/recent`, `GET /accounts` | Cleaned up & Removed | **Fully Removed** |
 | Hardcoded balances (₹120k / ₹35.5k) | Real user balances from `GET /home` & `GET /accounts` | Sourced from `totalBalanceMinor` | **Fully Replaced** |
 
+
+
+---
+
+## 6. Release 2: Social Identity, Mutual Connections, Groups & Collaborative Expense Tracker (Contract 2.0.0)
+
+### 6.1 Release 2 Money & Currency Rules
+- All monetary amounts remain `BIGINT` minor units in PostgreSQL and base-10 integer strings on the wire (`"50025"`).
+- **ISO 4217 Currency Precision:** 0-decimal currencies (`JPY`, `KRW`, `VND`, etc.), 3-decimal currencies (`BHD`, `KWD`, `OMR`, `JOD`, `TND`, etc.), and 2-decimal default (`INR`, `USD`, `EUR`, etc.) are supported via `src/common/money/currency.ts`.
+- **Deterministic Rounding:** All splits (`EQUAL`, `PERCENTAGE`, `SHARES`, `ADJUSTMENT`, `ITEMIZED`) use Hamilton largest-remainder allocation with tie-breaking by `participantKey` ascending (`u:<uuid>` or `g:<uuid>`).
+- **Percentages:** Scaled by `10,000` (`100% = 1_000_000`, supporting up to 4 decimal places such as `33.3333% = 333333`), or passed as decimal strings/numbers via `percentage`.
+- **Zero-Sum Ledger Invariant:** Every expense and settlement posts balanced entries to `CollaborativeLedgerEntry` such that `sum(deltaMinor) === 0` per currency and context.
+
+### 6.2 Release 2 Enums
+- `ConnectionStatus`: `PENDING`, `ACCEPTED`, `DECLINED`, `CANCELLED`
+- `ConnectionRequestPolicy`: `EVERYONE`, `MUTUAL_CONNECTIONS`, `NOBODY`
+- `ConnectionPolicy`: `CONNECTIONS_ONLY`, `ANYONE`
+- `GroupRole`: `OWNER`, `ADMIN`, `MEMBER`
+- `GroupCategory`: `TRIP`, `HOME`, `COUPLE`, `EVENT`, `PROJECT`, `FRIENDS`, `OTHER`
+- `GroupMemberStatus`: `ACTIVE`, `LEFT`, `REMOVED`
+- `InvitationChannel`: `IN_APP`, `LINK`, `EMAIL`, `PHONE`
+- `InvitationStatus`: `PENDING`, `ACCEPTED`, `DECLINED`, `REVOKED`, `EXPIRED`
+- `SharedExpenseContext`: `GROUP`, `DIRECT`
+- `SplitMethod`: `EQUAL`, `EXACT`, `PERCENTAGE`, `SHARES`, `ADJUSTMENT`, `ITEMIZED`
+- `AdditionalChargeAllocation`: `PROPORTIONAL`, `EQUAL`, `EXPLICIT`
+- `SettlementStatus`: `COMPLETED`, `REVERSED`
+- `RecurrenceFrequency`: `DAILY`, `WEEKLY`, `BIWEEKLY`, `MONTHLY`, `YEARLY`
+- `RecurringStatus`: `ACTIVE`, `PAUSED`, `COMPLETED`, `INVALID`
+- `PersonalLinkRole`: `OUTFLOW_PAID`, `PERSONAL_SHARE`, `SETTLEMENT_PAID`, `SETTLEMENT_RECEIVED`
+
+### 6.3 Social Identity, Discovery, Connections & Blocks
+All endpoints require `Authorization: Bearer <accessToken>`.
+
+- `GET /users/username/availability?username=` -> `{ username, normalizedUsername, available }` (rate-limited 30/min)
+- `PATCH /users/me/username` `{ username }` -> `{ id, username, normalizedUsername, usernameUpdatedAt }` (14-day cooldown after initial assignment; `USERNAME_TAKEN` 409, `USERNAME_RESERVED` 400)
+- `GET /users/me/privacy` & `PATCH /users/me/privacy` -> `{ preferences }` (`discoverableByUsername`, `discoverableByDisplayName`, `discoverableByEmail`, `discoverableByPhone`, `connectionRequestPolicy`, `allowDirectExpensesFrom`)
+- `GET /users/discover?query=&exactEmail=&exactPhone=&cursor=&limit=` -> `{ items, nextCursor, hasMore }` (excludes blocked users; email/phone require target opt-in; rate-limited 30/min)
+- `GET /users/:identifier/profile` -> `{ profile }` (lookup by UUID or `@username`; never exposes email, phone, or personal finances; includes `connectionStatus`, `mutualConnectionCount`, `profileShareUrl`, `qrPayload`)
+- `GET /connections?search=&cursor=&limit=` -> `{ items, nextCursor, hasMore }`
+- `GET /connections/requests/incoming?cursor=&limit=` & `GET /connections/requests/outgoing?cursor=&limit=`
+- `POST /connections/requests` `{ recipientId }` -> `{ connection, autoAccepted }` (simultaneous cross-requests auto-accept; rate-limited 20/min)
+- `POST /connections/requests/:connectionId/accept` | `decline` | `cancel` -> `{ connection }`
+- `DELETE /connections/:userId` -> `{ removed: true, userId }`
+- `GET /blocks`, `POST /blocks` `{ userId, reason? }`, `DELETE /blocks/:userId`
+
+### 6.4 Groups, Invitations & Guest Members
+- `POST /groups` `{ name, description?, category?, imageUrl?, currency?, simplifyDebts?, allowMemberInvites?, allowMemberExpenseEdit? }` -> `{ group }`
+- `GET /groups?includeArchived=` -> `{ groups }` (each with `myNetBalanceMinor`/`balanceDirection` in the **group currency only**, plus `balancesByCurrency`, `hasOtherCurrencyBalances`)
+- `GET /groups/:groupId` -> `{ group }` (active members + unclaimed guests; `myRole`, `memberCount`, `totalSpendingMinor` in group currency, `spendingByCurrency`)
+- `PATCH /groups/:groupId` `{ name?, description?, category?, imageUrl?, currency?, simplifyDebts?, allowMemberInvites?, allowMemberExpenseEdit?, version? }` -> `{ group }` (ADMIN/OWNER; `VERSION_CONFLICT` 409)
+- `POST /groups/:groupId/members` `{ userId, role? }` -> `{ member }` (ADMIN/OWNER; OWNER required for ADMIN role)
+- `PATCH /groups/:groupId/members/:userId/role` `{ role }` -> `{ member }` (OWNER only)
+- `DELETE /groups/:groupId/members/:userId` -> `{ member }` (ADMIN/OWNER; blocked if `MEMBER_HAS_OUTSTANDING_BALANCE` 409)
+- `POST /groups/:groupId/leave` -> `{ member }` (blocked for OWNER or if `MEMBER_HAS_OUTSTANDING_BALANCE` 409)
+- `POST /groups/:groupId/transfer-ownership` `{ newOwnerUserId }` -> `{ member }` (OWNER only)
+- `POST /groups/:groupId/archive` & `POST /groups/:groupId/restore` -> `{ group }` (OWNER only)
+- `DELETE /groups/:groupId` -> `{ deleted, softDeleted, groupId }` (OWNER only; blocked if `GROUP_HAS_OUTSTANDING_BALANCES` 409; soft-deletes if expense history exists)
+- `POST /groups/:groupId/invitations`, `GET /groups/:groupId/invitations`, `POST /groups/:groupId/invitations/:invitationId/revoke`
+- `GET /invitations` -> `{ items }` (with `groupName`, `groupCategory`, `inviterName`; never `tokenHash`), `POST /invitations/:invitationId/accept`, `POST /invitations/:invitationId/decline`
+- `POST /invitations/preview` `{ token }` -> `{ preview }` (read-only, never consumes a use; 30/min), `POST /invitations/redeem` `{ token }` (no use consumed when the caller is already an active member)
+- `POST /groups/:groupId/guests` `{ displayName, email?, phoneNumber? }`, `GET /groups/:groupId/guests`, `POST /guests/:guestId/claim` `{ invitationToken? }` (requires verified email/phone match or bound invitation token; never merges on display name alone)
+
+### 6.5 Shared Expenses, Balances, Debt Simplification & Settlements
+- `POST /shared-expenses/preview` -> `{ preview }` (uses exact same Split Engine without DB writes)
+- `POST /shared-expenses` & `POST /groups/:groupId/expenses` -> `{ expense, replayed }` (supports `Idempotency-Key` header or `idempotencyKey` body field; `IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD` 409)
+- `GET /shared-expenses?cursor=&limit=` & `GET /groups/:groupId/expenses?cursor=&limit=` -> `{ items, nextCursor, hasMore }`
+- `GET /shared-expenses/:expenseId` -> `{ expense }`
+- `PATCH /shared-expenses/:expenseId` -> `{ expense }` (supports optimistic `version` check; atomically reverses & replaces ledger entries)
+- Expense responses include `groupName`, `createdByName`, `commentCount`, and `displayName` on every payer/split. A new expense's `currency` defaults to the group's currency.
+- `POST /shared-expenses/duplicate-check` `{ groupId? | counterpartyUserId?, totalAmountMinor, currency?, expenseDate?, excludeExpenseId? }` -> `{ duplicates }` (same context, total and currency, ±1 day)
+- `DELETE /shared-expenses/:expenseId` & `POST /shared-expenses/:expenseId/restore` & `POST /shared-expenses/:expenseId/duplicate`
+- `GET /balances` -> `{ byCurrency, contexts }` (never mixes currencies)
+- `GET /groups/:groupId/balances` -> `{ groupId, groupCurrency, simplifyDebts, memberNetBalances, rawBalances, simplifiedBalances, suggestedRepayments, stats, simplifyDebtsEnabled, currencies }`. `rawBalances` = pairwise debts from expenses netted per pair (`balances/pairwise-obligations.ts`). `simplifiedBalances` = artha-opt-v2 minimum payments (`balances/group-repayments.ts`). `suggestedRepayments` = whichever the group uses. `toUpiId` only for the viewer's own debts. The legacy `currencies` shape is kept.
+- `GET /balances/people` -> `{ people, totalsByCurrency }`, `GET /balances/people/:counterpartyKey` -> `{ person }`: net per person across all groups (their `suggestedRepayments`) and direct balances; `upiId` only when you owe them (`balances/people-balances.service.ts`)
+- `POST /balances/people/settle` `{ clientRequestId?, counterpartyKey, currency, expectedNetMinor, amountMinor?, paymentMethod?, settledAt?, notes? }` -> `{ direction, cashAmountMinor, offsetAmountMinor, isFullSettle, settlements, replayed }`: one transaction; full settle books cash plus bilateral zero-cash offsets; partial settle books same-direction contexts largest first; `BALANCE_CHANGED` 409, `NOTHING_TO_SETTLE` 400, `SETTLEMENT_EXCEEDS_BALANCE` 400
+- `POST /groups/:groupId/balances/reconcile` -> `{ contextKey, reconciledCount, driftedCount }` (ADMIN/OWNER)
+- `GET /friends/:userId/balances` -> `{ friendUserId, directPairKey, directBalances, sharedGroups }` (separates direct vs group balances without double-counting)
+- `POST /settlements` & `POST /groups/:groupId/settlements` -> `{ settlement, replayed }` (supports `Idempotency-Key`; rejects over-settlement unless `allowOverpayment: true`)
+- `GET /settlements?cursor=&limit=` & `GET /groups/:groupId/settlements?cursor=&limit=` (rows include `payerDisplayName`, `recipientDisplayName`, `groupName`)
+- `POST /settlements/:settlementId/reverse` `{ reason? }` -> `{ settlement }`
+
+### 6.6 Activity, Notifications, PET Integration, Recurring, Comments, Attachments & Reports
+- `GET /activity?cursor=&limit=` & `GET /groups/:groupId/activity?cursor=&limit=` (rows include `actorDisplayName`, `groupName`)
+- `GET /notifications?unreadOnly=&cursor=&limit=`, `POST /notifications/:notificationId/read`, `POST /notifications/read-all`
+- `GET /notifications/preferences`, `PATCH /notifications/preferences`
+- `POST /reminders` `{ targetUserId, groupId?, currency? }` (rate-limited; 12h per-target cooldown)
+- `GET /shared-expenses/:expenseId/personal-impact` -> `{ actualCashOutflowMinor, personalConsumptionMinor, receivableMinor, payableMinor, links }`
+- `POST /shared-expenses/:expenseId/link-personal` & `POST /settlements/:settlementId/link-personal` (prevents double-counting; never mutates personal accounts without explicit user action)
+- `POST /recurring-expenses`, `GET /recurring-expenses`, `POST /recurring-expenses/:id/pause`, `POST /recurring-expenses/:id/resume`, `POST /recurring-expenses/process-due`
+- `GET /shared-expenses/:expenseId/comments`, `POST /shared-expenses/:expenseId/comments`, `DELETE /shared-expenses/:expenseId/comments/:commentId`
+- `POST /shared-expenses/:expenseId/attachments` (multipart `file`, JPEG/PNG/WebP/PDF <= 5MB), `GET /shared-expenses/:expenseId/attachments`, `GET /shared-expenses/:expenseId/attachments/:attachmentId/download`, `DELETE /shared-expenses/:expenseId/attachments/:attachmentId`
+- `GET /groups/:groupId/reports/summary?from=&to=&currency=` & `GET /groups/:groupId/reports/export.csv?from=&to=&currency=`
+
+
+---
+
+## 7. Release 2: Explainable Debt Optimization & Smart Settle Engine (Contract 2.1.0)
+
+### 7.1 Smart Settle Endpoints
+All endpoints require `Authorization: Bearer <accessToken>` and return the standard `TransformInterceptor` envelope.
+
+- `POST /smart-settle/preview` `{ scopeType, groupId?, groupIds?, friendUserId?, currency, memberIds? }` -> `{ preview: SmartSettlePlanView }` (read-only; computes original obligation graph, net balances, direct netting, circular debt cycles, chain compression, residual matching, full calculation provenance, and metrics).
+- `POST /smart-settle/simulate` `{ ...previewDto, hypotheticalPayments: [{ edgeId, amountMinor }] }` -> `{ simulation: { plan, simulatedRemainingBalances, simulatedRemainingMovementMinor } }` (read-only partial/full simulation).
+- `POST /smart-settle/plans` `{ ...previewDto, clientRequestId }` -> `{ plan: SmartSettlePlanView }` (idempotent plan persistence with `sourceRevisionHash` and `SettlementPlanApproval[]`).
+- `GET /smart-settle/plans/:planId` -> `{ plan: SmartSettlePlanView }` (checks `isStale` against current ledger/expense revision).
+- `GET /smart-settle/plans/:planId/graph` -> `{ nodes, originalEdges, optimizedEdges, circularCycles }`.
+- `GET /smart-settle/plans/:planId/explanation` -> `{ metrics, transformationSteps, circularCycles }`.
+- `GET /smart-settle/plans/:planId/payments/:paymentId/explanation` -> `{ explanation, edge }`.
+- `POST /smart-settle/plans/:planId/authorize` (and `/approve` alias) `{ approve, comment? }` -> `{ plan }` (transitions `PENDING_AUTHORIZATION` -> `READY` once all affected participants approve, or `CANCELLED` on rejection).
+- `POST /smart-settle/plans/:planId/cancel` `{ reason? }` -> `{ plan }` (preserves completed settlements).
+- `POST /smart-settle/plans/:planId/payments` `{ clientRequestId, edgeId, amountMinor, settledAt, paymentMethod, notes?, proofUrl? }` -> `{ plan, settlementId }` (idempotent settlement creation + zero-sum ledger posting + instruction remaining-amount update).
+- `POST /smart-settle/plans/:planId/payments/:settlementId/confirm` `{ confirmed, reason? }` -> `{ plan }` (confirms payment and completes plan when all instructions reach 0, or reverses settlement and restores instruction capacity).
+- `POST /smart-settle/plans/:planId/netting/apply` -> `{ plan }` (v2.2: books zero-cash cross-group netting; requires full approval and a non-stale plan; idempotent via `nettingAppliedAt`).
+- `GET /smart-settle/plans/:planId/audit` -> `{ audit: { planId, version, calculationExplanation, originalObligationCount, optimizedTransferCount, events } }`.
+
+**v2.2 (`artha-opt-v2`).** Preview and plan requests accept `strategy: 'MIN_TRANSFERS' | 'DIRECT_ONLY'`. The new response fields and execution rules are listed in `docs/GROUPS_API_CONTRACT.md` §8, and the algorithm is described in `backend/docs/SMART_SETTLE_ALGORITHM.md`. Requires migration `20261206120000_smart_settle_v2_routing_netting`.
+
+### 7.2 Smart Settle Accounting Invariants
+1. Original and optimized participant net positions are identical (`sum(net) === 0`).
+2. Every optimized payment instruction carries `ObligationAllocation[]` bounded by each underlying obligation's residual capacity.
+3. No cash movement is recorded for `preview`, `simulate`, or `CIRCULAR_DEBT_CANCELLATION` steps.
+4. A recorded payment posts one `Settlement` + `CollaborativeLedgerEntry` pair **per context it clears** (v2), all linked via `SmartSettlePaymentLink` with a shared `batchId` and never double-counted. After all payments and netting, every participant's position in every group is exactly zero.
+5. Netting settlements move no money (`paymentMethod: OTHER`) and are recorded on the plan (`nettingSettlementIds`).

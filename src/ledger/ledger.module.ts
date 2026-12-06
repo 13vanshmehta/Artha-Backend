@@ -28,5 +28,6 @@ import { TransactionsService } from './transactions/transactions.service';
     TransactionsService,
     AnalyticsService,
   ],
+  exports: [TransactionsService, AccountsService, CategoriesService],
 })
 export class LedgerModule {}
