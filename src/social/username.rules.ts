@@ -2,7 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 
 export const USERNAME_MIN_LENGTH = 3;
 export const USERNAME_MAX_LENGTH = 30;
-export const USERNAME_CHANGE_COOLDOWN_DAYS = 14;
+export const USERNAME_CHANGE_COOLDOWN_DAYS = 30;
 
 const USERNAME_REGEX = /^[a-z0-9](?:[a-z0-9._]*[a-z0-9])?$/;
 

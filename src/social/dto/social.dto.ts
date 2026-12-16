@@ -6,6 +6,7 @@ import {
   IsArray,
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -108,6 +109,14 @@ export class SendConnectionRequestDto {
   @ApiProperty({ description: 'Target user UUID' })
   @IsUUID()
   recipientId!: string;
+
+  @ApiPropertyOptional({
+    enum: ['MANUAL', 'QR'],
+    description: 'Set to QR to connect immediately when scanning a friend QR code.',
+  })
+  @IsOptional()
+  @IsIn(['MANUAL', 'QR'])
+  source?: 'MANUAL' | 'QR';
 }
 
 export class ListConnectionsQueryDto {

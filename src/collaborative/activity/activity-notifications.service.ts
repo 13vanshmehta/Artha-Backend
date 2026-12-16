@@ -260,15 +260,20 @@ export class ActivityNotificationsService {
     }
 
     const owedMinor = -targetProj.netBalanceMinor;
-    const formattedAmount = `${minorToString(owedMinor)} ${currency}`;
+    const major = Number(owedMinor) / 100;
+    const symbol = currency === 'INR' ? '₹' : `${currency} `;
+    const formattedAmount = `${symbol}${major.toLocaleString('en-IN', {
+      minimumFractionDigits: major % 1 === 0 ? 0 : 2,
+      maximumFractionDigits: 2,
+    })}`;
 
     await this.prisma.$transaction(async (tx) => {
       await tx.notification.create({
         data: {
           userId: params.targetUserId,
           type: NotificationType.PAYMENT_REMINDER,
-          title: 'Payment reminder',
-          body: `${params.senderName} sent a friendly reminder to settle ${formattedAmount}.`,
+          title: `Payment reminder (${formattedAmount})`,
+          body: `${params.senderName} sent a friendly reminder to settle ${formattedAmount}${groupName ? ` in ${groupName}` : ''}.`,
           deepLink: params.groupId ? `/groups/${params.groupId}` : `/balances`,
           dedupeKey: `reminder:${params.senderId}:${params.targetUserId}:${Date.now()}`,
         },

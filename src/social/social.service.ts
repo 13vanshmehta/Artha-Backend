@@ -53,6 +53,60 @@ export function directPairKeyOf(a: string, b: string): string {
 export class SocialService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * Ensures a user always has a unique default `@username` saved in PostgreSQL.
+   * Leaves `usernameUpdatedAt` null so the user can change this auto-assigned
+   * handle right away without triggering the 30-day change cooldown.
+   */
+  async ensureDefaultUsername(userId: string): Promise<string | null> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, username: true, displayName: true, email: true },
+    });
+    if (!user) return null;
+    if (user.username) return user.username;
+
+    const rawSource = user.displayName || user.email?.split('@')[0] || 'artha_user';
+    const base =
+      rawSource
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 22) || 'artha_user';
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const suffix =
+        attempt === 0
+          ? ''
+          : `_${Math.floor(100 + Math.random() * 9000)}`;
+      const candidate = `${base.length < 3 ? `user_${base}` : base}${suffix}`.slice(
+        0,
+        30,
+      );
+      const normalizedCandidate = candidate.toLowerCase();
+      try {
+        const updated = await this.prisma.user.update({
+          where: { id: userId },
+          data: {
+            username: candidate,
+            normalizedUsername: normalizedCandidate,
+          },
+          select: { username: true },
+        });
+        return updated.username;
+      } catch (err) {
+        if (
+          err instanceof Prisma.PrismaClientKnownRequestError &&
+          err.code === 'P2002'
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return null;
+  }
+
   async checkUsernameAvailability(
     rawUsername: string,
     currentUserId?: string,
@@ -288,11 +342,15 @@ export class SocialService {
         clean,
       );
 
+    const normalizedLookup = clean.replace(/^@+/, '').toLowerCase();
     const target = await this.prisma.user.findFirst({
       where: isUuid
         ? { id: clean, deletedAt: null, status: UserStatus.ACTIVE }
         : {
-            normalizedUsername: clean.replace(/^@+/, '').toLowerCase(),
+            OR: [
+              { normalizedUsername: normalizedLookup },
+              { username: { equals: normalizedLookup, mode: 'insensitive' } },
+            ],
             deletedAt: null,
             status: UserStatus.ACTIVE,
           },
@@ -307,6 +365,11 @@ export class SocialService {
 
     if (!target) {
       throw SocialErrors.userNotFound();
+    }
+
+    if (target.id === viewerId && !target.username) {
+      const assigned = await this.ensureDefaultUsername(target.id);
+      if (assigned) target.username = assigned;
     }
 
     if (target.id !== viewerId && (await this.isBlockedEitherWay(viewerId, target.id))) {
@@ -348,8 +411,8 @@ export class SocialService {
     }
 
     const shareHandle = target.username ? `@${target.username}` : target.id;
-    const profileShareUrl = `https://artha.app/u/${target.username ?? target.id}`;
-    const qrPayload = `artha://profile/${target.id}${target.username ? `?u=${encodeURIComponent(target.username)}` : ''}`;
+    const profileShareUrl = `artha://u/${target.username ?? target.id}`;
+    const qrPayload = `artha://u/${target.username ?? target.id}`;
 
     return {
       id: target.id,
@@ -667,7 +730,12 @@ export class SocialService {
     return { matches };
   }
 
-  async sendConnectionRequest(requesterId: string, recipientId: string) {
+  async sendConnectionRequest(
+    requesterId: string,
+    recipientId: string,
+    source: 'MANUAL' | 'QR' = 'MANUAL',
+  ) {
+    const isInstantQr = source === 'QR';
     if (requesterId === recipientId) {
       throw SocialErrors.selfActionNotAllowed('connect with');
     }
@@ -713,6 +781,14 @@ export class SocialService {
     const [userLowId, userHighId] = canonicalPair(requesterId, recipientId);
 
     return this.prisma.$transaction(async (tx) => {
+      const requester = await tx.user.findUnique({
+        where: { id: requesterId },
+        select: { displayName: true, username: true },
+      });
+      const requesterLabel = requester?.username
+        ? `${requester.displayName} (@${requester.username})`
+        : requester?.displayName || 'Someone';
+
       const existing = await tx.userConnection.findUnique({
         where: { userLowId_userHighId: { userLowId, userHighId } },
       });
@@ -722,10 +798,10 @@ export class SocialService {
           throw SocialErrors.connectionAlreadyExists();
         }
         if (existing.status === ConnectionStatus.PENDING) {
-          if (existing.requesterId === requesterId) {
+          if (existing.requesterId === requesterId && !isInstantQr) {
             throw SocialErrors.connectionPending();
           }
-          // Simultaneous cross-request: deterministically accept!
+          // Simultaneous cross-request or QR instant add: deterministically accept!
           const now = new Date();
           const accepted = await tx.userConnection.update({
             where: { id: existing.id },
@@ -739,15 +815,17 @@ export class SocialService {
               eventType: ActivityEventType.CONNECTION_ACCEPTED,
               actorId: requesterId,
               targetUserId: recipientId,
-              summary: 'Connection request accepted',
+              summary: isInstantQr ? 'Connected via QR code' : 'Connection request accepted',
             },
           });
           await tx.notification.create({
             data: {
               userId: recipientId,
               type: NotificationType.CONNECTION_ACCEPTED,
-              title: 'Connection accepted',
-              body: 'You are now mutually connected.',
+              title: isInstantQr ? 'New friend added' : 'Friend request accepted',
+              body: isInstantQr
+                ? `${requesterLabel} added you via QR code. You can now split expenses together!`
+                : `${requesterLabel} accepted your friend request. You can now split expenses together!`,
               deepLink: `/users/${requesterId}`,
               dedupeKey: `conn-accepted:${existing.id}`,
             },
@@ -755,27 +833,31 @@ export class SocialService {
           return { connection: accepted, autoAccepted: true };
         }
 
-        // DECLINED or CANCELLED -> re-request
+        // DECLINED or CANCELLED -> re-request (or instant accept for QR)
         const reopened = await tx.userConnection.update({
           where: { id: existing.id },
           data: {
             requesterId,
             recipientId,
-            status: ConnectionStatus.PENDING,
-            respondedAt: null,
+            status: isInstantQr ? ConnectionStatus.ACCEPTED : ConnectionStatus.PENDING,
+            respondedAt: isInstantQr ? new Date() : null,
           },
         });
         await tx.notification.create({
           data: {
             userId: recipientId,
-            type: NotificationType.CONNECTION_REQUEST,
-            title: 'New connection request',
-            body: 'Someone wants to connect with you on Artha.',
-            deepLink: `/connections/requests`,
+            type: isInstantQr
+              ? NotificationType.CONNECTION_ACCEPTED
+              : NotificationType.CONNECTION_REQUEST,
+            title: isInstantQr ? 'New friend added' : 'New friend request',
+            body: isInstantQr
+              ? `${requesterLabel} added you via QR code. You can now split expenses together!`
+              : `${requesterLabel} wants to be your friend on Artha.`,
+            deepLink: isInstantQr ? `/users/${requesterId}` : `/connections/requests`,
             dedupeKey: `conn-req:${reopened.id}:${reopened.updatedAt.getTime()}`,
           },
         });
-        return { connection: reopened, autoAccepted: false };
+        return { connection: reopened, autoAccepted: isInstantQr };
       }
 
       const created = await tx.userConnection.create({
@@ -784,30 +866,37 @@ export class SocialService {
           userHighId,
           requesterId,
           recipientId,
-          status: ConnectionStatus.PENDING,
+          status: isInstantQr ? ConnectionStatus.ACCEPTED : ConnectionStatus.PENDING,
+          respondedAt: isInstantQr ? new Date() : null,
         },
       });
 
       await tx.activityEvent.create({
         data: {
-          eventType: ActivityEventType.CONNECTION_REQUESTED,
+          eventType: isInstantQr
+            ? ActivityEventType.CONNECTION_ACCEPTED
+            : ActivityEventType.CONNECTION_REQUESTED,
           actorId: requesterId,
           targetUserId: recipientId,
-          summary: 'Connection request sent',
+          summary: isInstantQr ? 'Connected via QR code' : 'Connection request sent',
         },
       });
       await tx.notification.create({
         data: {
           userId: recipientId,
-          type: NotificationType.CONNECTION_REQUEST,
-          title: 'New connection request',
-          body: 'Someone wants to connect with you on Artha.',
-          deepLink: `/connections/requests`,
+          type: isInstantQr
+            ? NotificationType.CONNECTION_ACCEPTED
+            : NotificationType.CONNECTION_REQUEST,
+          title: isInstantQr ? 'New friend added' : 'New friend request',
+          body: isInstantQr
+            ? `${requesterLabel} added you via QR code. You can now split expenses together!`
+            : `${requesterLabel} wants to be your friend on Artha.`,
+          deepLink: isInstantQr ? `/users/${requesterId}` : `/connections/requests`,
           dedupeKey: `conn-req:${created.id}`,
         },
       });
 
-      return { connection: created, autoAccepted: false };
+      return { connection: created, autoAccepted: isInstantQr };
     });
   }
 
@@ -839,20 +928,28 @@ export class SocialService {
         },
       });
 
+      const accepter = await tx.user.findUnique({
+        where: { id: userId },
+        select: { displayName: true, username: true },
+      });
+      const accepterLabel = accepter?.username
+        ? `${accepter.displayName} (@${accepter.username})`
+        : accepter?.displayName || 'Your friend';
+
       await tx.activityEvent.create({
         data: {
           eventType: ActivityEventType.CONNECTION_ACCEPTED,
           actorId: userId,
           targetUserId: conn.requesterId,
-          summary: 'Connection request accepted',
+          summary: `${accepterLabel} accepted your friend request`,
         },
       });
       await tx.notification.create({
         data: {
           userId: conn.requesterId,
           type: NotificationType.CONNECTION_ACCEPTED,
-          title: 'Connection accepted',
-          body: 'Your connection request was accepted.',
+          title: 'Friend request accepted',
+          body: `${accepterLabel} accepted your friend request. You can now split expenses together!`,
           deepLink: `/users/${userId}`,
           dedupeKey: `conn-accepted:${connectionId}`,
         },

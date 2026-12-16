@@ -62,10 +62,11 @@ export class SocialController {
   @Get('users/me/privacy')
   @ApiOperation({ summary: 'Get social discovery and connection privacy settings' })
   async getPrivacy(@CurrentUser() user: AuthenticatedPrincipal) {
-    const preferences = await this.socialService.getPrivacyPreferences(
-      user.userId,
-    );
-    return { preferences };
+    const [preferences, profile] = await Promise.all([
+      this.socialService.getPrivacyPreferences(user.userId),
+      this.socialService.getPublicProfile(user.userId, user.userId),
+    ]);
+    return { preferences, profile };
   }
 
   @Patch('users/me/privacy')
@@ -155,6 +156,7 @@ export class SocialController {
     return this.socialService.sendConnectionRequest(
       user.userId,
       dto.recipientId,
+      dto.source ?? 'MANUAL',
     );
   }
 

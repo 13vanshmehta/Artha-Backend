@@ -578,6 +578,18 @@ export class SharedExpensesService {
           },
         });
 
+        const actor = await tx.user.findUnique({
+          where: { id: userId },
+          select: { displayName: true },
+        });
+        const actorName = actor?.displayName || 'Someone';
+        const majorAmt = Number(dto.totalAmountMinor) / 100;
+        const amtSymbol = currency === 'INR' ? '₹' : `${currency} `;
+        const amtFormatted = `${amtSymbol}${majorAmt.toLocaleString('en-IN', {
+          minimumFractionDigits: majorAmt % 1 === 0 ? 0 : 2,
+          maximumFractionDigits: 2,
+        })}`;
+
         for (const uid of ctx.recipientUserIds) {
           await tx.notification.create({
             data: {
@@ -586,7 +598,7 @@ export class SharedExpensesService {
               title: ctx.groupName
                 ? `New expense in ${ctx.groupName}`
                 : 'New shared expense',
-              body: `"${created.title}" was added.`,
+              body: `${actorName} added "${created.title}" (${amtFormatted}).`,
               deepLink: `/shared-expenses/${created.id}`,
               dedupeKey: `expense-created:${created.id}:${uid}`,
             },

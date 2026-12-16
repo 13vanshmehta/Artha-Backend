@@ -93,6 +93,18 @@ export class ReverseSettlementDto {
   reason?: string;
 }
 
+export class VerifySettlementDto {
+  @ApiProperty({ enum: ['CONFIRM', 'REJECT'] })
+  @IsEnum(['CONFIRM', 'REJECT'])
+  action!: 'CONFIRM' | 'REJECT';
+
+  @ApiPropertyOptional({ example: 'Did not receive in my bank/UPI yet' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  reason?: string;
+}
+
 export class ListSettlementsQueryDto {
   @ApiPropertyOptional()
   @IsOptional()

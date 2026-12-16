@@ -28,6 +28,15 @@ import {
   ListSettlementsQueryDto,
 } from './dto/settlements.dto';
 
+function formatSettlementAmount(amountMinor: bigint, currency: string): string {
+  const major = Number(amountMinor) / 100;
+  const symbol = currency === 'INR' ? '₹' : `${currency} `;
+  return `${symbol}${major.toLocaleString('en-IN', {
+    minimumFractionDigits: major % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 export function serializeSettlement(s: Settlement) {
   return {
     id: s.id,
@@ -341,20 +350,32 @@ export class SettlementsService {
             settlementId: settlement.id,
             targetUserId:
               recipient.userId === userId ? payer.userId : recipient.userId,
-            summary: `Recorded settlement of ${minorToString(dto.amountMinor)} ${currency}`,
+            summary: `Recorded settlement of ${formatSettlementAmount(dto.amountMinor, currency)}`,
           },
         });
+
+        const actor = await tx.user.findUnique({
+          where: { id: userId },
+          select: { displayName: true },
+        });
+        const actorName = actor?.displayName || 'Your friend';
+        const formattedAmount = formatSettlementAmount(dto.amountMinor, currency);
 
         const notifyIds = [payer.userId, recipient.userId].filter(
           (id): id is string => Boolean(id && id !== userId),
         );
         for (const uid of notifyIds) {
+          const isReceiver = uid === recipient.userId;
           await tx.notification.create({
             data: {
               userId: uid,
               type: NotificationType.SETTLEMENT_CREATED,
-              title: 'Settlement recorded',
-              body: `A settlement of ${minorToString(dto.amountMinor)} ${currency} was recorded.`,
+              title: isReceiver
+                ? `Verify payment of ${formattedAmount}`
+                : `Settlement recorded (${formattedAmount})`,
+              body: isReceiver
+                ? `${actorName} marked ${formattedAmount} as paid. Please confirm you received it, or reject if not received.`
+                : `${actorName} recorded a settlement of ${formattedAmount}.`,
               deepLink: groupId ? `/groups/${groupId}` : `/balances`,
               dedupeKey: `settlement-created:${settlement.id}:${uid}`,
             },
@@ -367,6 +388,83 @@ export class SettlementsService {
 
     const [named] = await this.withNames([result]);
     return { settlement: named, replayed };
+  }
+
+  async verifySettlement(
+    userId: string,
+    settlementId: string,
+    action: 'CONFIRM' | 'REJECT',
+    reason?: string,
+  ) {
+    const settlement = await this.prisma.settlement.findUnique({
+      where: { id: settlementId },
+    });
+    if (!settlement) {
+      throw new NotFoundException({
+        errorCode: 'SETTLEMENT_NOT_FOUND',
+        message: 'Settlement not found.',
+      });
+    }
+    if (settlement.recipientUserId !== userId) {
+      throw new ForbiddenException({
+        errorCode: 'ONLY_RECEIVER_CAN_VERIFY',
+        message: 'Only the payment receiver can verify or reject this settlement.',
+      });
+    }
+    if (settlement.status === SettlementStatus.REVERSED) {
+      throw new BadRequestException({
+        errorCode: 'SETTLEMENT_ALREADY_REVERSED',
+        message: 'This settlement is already reversed and pending re-verification.',
+      });
+    }
+
+    const receiver = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { displayName: true },
+    });
+    const receiverName = receiver?.displayName || 'Your friend';
+    const formattedAmount = formatSettlementAmount(
+      settlement.amountMinor,
+      settlement.currency,
+    );
+
+    if (action === 'CONFIRM') {
+      if (settlement.payerUserId) {
+        await this.prisma.notification.create({
+          data: {
+            userId: settlement.payerUserId,
+            type: NotificationType.SETTLEMENT_CREATED,
+            title: `Payment verified (${formattedAmount})`,
+            body: `${receiverName} confirmed receiving ${formattedAmount}. This settlement is complete!`,
+            deepLink: settlement.groupId ? `/groups/${settlement.groupId}` : `/balances`,
+            dedupeKey: `settlement-verified:${settlement.id}:${settlement.payerUserId}`,
+          },
+        });
+      }
+      const [named] = await this.withNames([serializeSettlement(settlement)]);
+      return { settlement: named, verification: 'CONFIRMED' as const };
+    }
+
+    // REJECT: reverse ledger posting so the balance returns to pending/unpaid,
+    // and ask the payer to re-verify.
+    const reversed = await this.reverseSettlement(
+      userId,
+      settlementId,
+      reason?.trim() || 'Receiver could not verify payment receipt',
+    );
+    if (settlement.payerUserId) {
+      await this.prisma.notification.create({
+        data: {
+          userId: settlement.payerUserId,
+          type: NotificationType.SETTLEMENT_REVERSED,
+          title: `Payment not received — please re-verify`,
+          body: `${receiverName} could not verify your ${formattedAmount} payment. This settlement is pending again — please re-check and mark paid once confirmed.`,
+          deepLink: settlement.groupId ? `/groups/${settlement.groupId}` : `/balances`,
+          dedupeKey: `settlement-rejected:${settlement.id}:${settlement.payerUserId}`,
+        },
+      });
+    }
+    return { settlement: reversed, verification: 'REJECTED' as const };
   }
 
   async reverseSettlement(
@@ -468,7 +566,7 @@ export class SettlementsService {
           actorId: userId,
           groupId: settlement.groupId,
           settlementId: settlement.id,
-          summary: `Reversed settlement of ${minorToString(settlement.amountMinor)} ${settlement.currency}`,
+          summary: `Reversed settlement of ${formatSettlementAmount(settlement.amountMinor, settlement.currency)}`,
         },
       });
 

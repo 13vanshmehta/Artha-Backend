@@ -374,6 +374,20 @@ export class PeopleBalancesService {
           ? dto.counterpartyKey.slice(2)
           : null;
 
+        const actor = await tx.user.findUnique({
+          where: { id: userId },
+          select: { displayName: true },
+        });
+        const actorName = actor?.displayName || 'Your friend';
+        const fmtMoney = (minor: bigint) => {
+          const major = Number(minor) / 100;
+          const sym = currency === 'INR' ? '₹' : `${currency} `;
+          return `${sym}${major.toLocaleString('en-IN', {
+            minimumFractionDigits: major % 1 === 0 ? 0 : 2,
+            maximumFractionDigits: 2,
+          })}`;
+        };
+
         const booked = [];
         for (const [i, leg] of legs.entries()) {
           const fromKey = leg.reverse ? creditorKey : debtorKey;
@@ -393,8 +407,8 @@ export class PeopleBalancesService {
             idempotencyKey: dto.clientRequestId ? `${dto.clientRequestId}:${i}` : null,
             auditRef: `people-settle:${dto.counterpartyKey}:settlement:{id}`,
             activitySummary: !leg.cash
-              ? `Offset ${minorToString(leg.amount)} ${currency} across groups`
-              : `Recorded settlement of ${minorToString(leg.amount)} ${currency}`,
+              ? `Offset ${fmtMoney(leg.amount)} across groups`
+              : `Recorded settlement of ${fmtMoney(leg.amount)}`,
             activityTargetUserId: counterpartyUserId,
           });
           booked.push({
@@ -406,14 +420,17 @@ export class PeopleBalancesService {
         }
 
         if (counterpartyUserId) {
+          const formatted = fmtMoney(amount);
           await tx.notification.create({
             data: {
               userId: counterpartyUserId,
               type: NotificationType.SETTLEMENT_CREATED,
-              title: iPay ? 'Payment recorded' : 'Payment received',
+              title: iPay
+                ? `Verify payment of ${formatted}`
+                : `Payment received (${formatted})`,
               body: iPay
-                ? `A payment of ${minorToString(amount)} ${currency} to you was recorded.`
-                : `Your payment of ${minorToString(amount)} ${currency} was marked as received.`,
+                ? `${actorName} marked ${formatted} as paid. Please confirm you received it, or reject if not received.`
+                : `${actorName} marked your ${formatted} payment as received.`,
               deepLink: '/groups',
               dedupeKey: `people-settle:${booked[0]?.settlement.id}:${counterpartyUserId}`,
             },

@@ -19,6 +19,7 @@ import {
   CreateSettlementDto,
   ListSettlementsQueryDto,
   ReverseSettlementDto,
+  VerifySettlementDto,
 } from './dto/settlements.dto';
 import { SettlementsService } from './settlements.service';
 
@@ -95,5 +96,20 @@ export class SettlementsController {
       dto.reason,
     );
     return { settlement };
+  }
+
+  @Post('settlements/:settlementId/verify')
+  @ApiOperation({ summary: 'Confirm or reject a settlement as the receiver' })
+  async verifySettlement(
+    @CurrentUser() user: AuthenticatedPrincipal,
+    @Param('settlementId', new ParseUUIDPipe()) settlementId: string,
+    @Body() dto: VerifySettlementDto,
+  ) {
+    return this.settlementsService.verifySettlement(
+      user.userId,
+      settlementId,
+      dto.action,
+      dto.reason,
+    );
   }
 }
