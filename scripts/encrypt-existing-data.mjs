@@ -31,16 +31,23 @@ function encrypt(value) {
   return `${ENCRYPTED_PREFIX}${iv.toString('base64url')}:${authTag.toString('base64url')}:${encrypted.toString('base64url')}`;
 }
 
-const WIDEN_STATEMENTS = [
-  'ALTER TABLE "User" ALTER COLUMN "bio" TYPE TEXT',
-  'ALTER TABLE "User" ALTER COLUMN "upiId" TYPE TEXT',
-  'ALTER TABLE "Account" ALTER COLUMN "institution" TYPE TEXT',
-  'ALTER TABLE "Transaction" ALTER COLUMN "payee" TYPE TEXT',
-  'ALTER TABLE "Transaction" ALTER COLUMN "note" TYPE TEXT',
-  'ALTER TABLE "ExpenseGroup" ALTER COLUMN "description" TYPE TEXT',
+const WIDEN_COLUMNS = [
+  { table: 'User', column: 'bio' },
+  { table: 'User', column: 'upiId' },
+  { table: 'Account', column: 'institution' },
+  { table: 'Transaction', column: 'payee' },
+  { table: 'Transaction', column: 'note' },
+  { table: 'ExpenseGroup', column: 'description' },
 ];
 
-const prisma = new PrismaClient();
+const dbUrl = (
+  process.env.DATABASE_URL_UNPOOLED ||
+  process.env.DATABASE_URL ||
+  ''
+).trim();
+const prisma = new PrismaClient(
+  dbUrl ? { datasources: { db: { url: dbUrl } } } : undefined,
+);
 
 async function backfillTable(label, delegate, fields) {
   const select = { id: true };
@@ -82,10 +89,30 @@ async function main() {
   );
 
   if (!isDryRun) {
-    for (const sql of WIDEN_STATEMENTS) {
-      await prisma.$executeRawUnsafe(sql);
+    let widenedCount = 0;
+    for (const { table, column } of WIDEN_COLUMNS) {
+      const info = await prisma.$queryRawUnsafe(
+        `SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`,
+        table,
+        column,
+      );
+      const dataType = Array.isArray(info) ? info[0]?.data_type : undefined;
+      if (dataType && dataType !== 'text') {
+        await prisma.$executeRawUnsafe(
+          `ALTER TABLE "${table}" ALTER COLUMN "${column}" TYPE TEXT`,
+        );
+        widenedCount += 1;
+      }
     }
-    console.log('[schema] Widened sensitive VARCHAR columns to TEXT.');
+    if (widenedCount > 0) {
+      console.log(
+        `[schema] Widened ${widenedCount} column(s) to TEXT. Reconnecting to clear cached query plans...`,
+      );
+      await prisma.$disconnect();
+      await prisma.$connect();
+    } else {
+      console.log('[schema] All sensitive columns are already TEXT.');
+    }
   }
 
   await backfillTable('User', prisma.user, ['bio', 'phoneNumber', 'upiId']);
