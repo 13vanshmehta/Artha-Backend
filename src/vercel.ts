@@ -18,6 +18,7 @@ async function getExpressApp(): Promise<Express> {
       const nestApp = await NestFactory.create(
         AppModule,
         new ExpressAdapter(expressApp),
+        { bodyParser: false },
       );
       configureArthaApp(nestApp);
       await nestApp.init();

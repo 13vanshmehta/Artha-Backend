@@ -7,6 +7,12 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { PrismaClient } from '@prisma/client';
 import { ValidatedEnvConfig } from '../config/env.validation';
+import {
+  decryptResultDeep,
+  encryptModelData,
+  ENCRYPTED_MODEL_FIELDS,
+  resolveEncryptionKey,
+} from '../common/crypto/field-encryption';
 
 /**
  * Human-readable description of a connection target with the password removed,
@@ -147,6 +153,86 @@ export class PrismaService
     });
 
     this.target = describeDatabaseTarget(rawDatabaseUrl);
+
+    // Ensure DATA_ENCRYPTION_KEY (if set) is validated and loaded into process.env
+    const encryptionKey = configService.get('DATA_ENCRYPTION_KEY', {
+      infer: true,
+    });
+    if (encryptionKey) {
+      process.env.DATA_ENCRYPTION_KEY = encryptionKey;
+      resolveEncryptionKey(encryptionKey);
+    }
+
+    // Transparently encrypt sensitive fields on write and decrypt on read using
+    // Prisma 6's query extension API.
+    const self = this;
+    const extended = this.$extends({
+      name: 'artha-field-encryption',
+      query: {
+        $allModels: {
+          async $allOperations({ model, operation, args, query }) {
+            const shouldEncrypt =
+              model &&
+              model in ENCRYPTED_MODEL_FIELDS &&
+              (operation === 'create' ||
+                operation === 'createMany' ||
+                operation === 'createManyAndReturn' ||
+                operation === 'update' ||
+                operation === 'updateMany' ||
+                operation === 'upsert');
+
+            const nextArgs =
+              args && typeof args === 'object'
+                ? ({ ...(args as Record<string, unknown>) } as Record<
+                    string,
+                    unknown
+                  >)
+                : args;
+
+            if (shouldEncrypt && nextArgs && typeof nextArgs === 'object') {
+              if ('data' in nextArgs) {
+                nextArgs.data = encryptModelData(model, nextArgs.data);
+              }
+              if (operation === 'upsert') {
+                if ('create' in nextArgs) {
+                  nextArgs.create = encryptModelData(model, nextArgs.create);
+                }
+                if ('update' in nextArgs) {
+                  nextArgs.update = encryptModelData(model, nextArgs.update);
+                }
+              }
+            }
+
+            const result = await query(nextArgs as typeof args);
+            return decryptResultDeep(result);
+          },
+        },
+      },
+    });
+
+    // Preserve NestJS lifecycle hooks & custom methods while routing all model
+    // queries through the encryption-extended client.
+    const selfMethods = new Set([
+      'onModuleInit',
+      'onModuleDestroy',
+      'verifyConnectivity',
+      'logger',
+      'target',
+    ]);
+    return new Proxy(this, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && selfMethods.has(prop)) {
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        }
+        const extVal = Reflect.get(extended as object, prop);
+        if (extVal !== undefined) {
+          return typeof extVal === 'function' ? extVal.bind(extended) : extVal;
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(self) : val;
+      },
+    }) as unknown as PrismaService;
   }
 
   /**

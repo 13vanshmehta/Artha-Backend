@@ -260,17 +260,13 @@ export class AnalyticsService {
       this.totals(userId, currency, today),
       this.totals(userId, currency, lastMonthToDate),
       this.byCategory(userId, currency, month),
-      this.prisma.transaction.groupBy({
-        by: ['payee'],
+      this.prisma.transaction.findMany({
         where: {
           ...this.baseWhere(userId, currency, month),
           type: TransactionType.EXPENSE,
           payee: { not: null },
         },
-        _sum: { amountMinor: true },
-        _count: { _all: true },
-        orderBy: { _sum: { amountMinor: 'desc' } },
-        take: HOME_TOP_PAYEES,
+        select: { payee: true, amountMinor: true },
       }),
       this.prisma.transaction.findMany({
         where: { userId, deletedAt: null },
@@ -362,12 +358,26 @@ export class AnalyticsService {
         transactionCount: todayTotals.count,
       },
       topExpenseCategories: monthCategories.items.slice(0, HOME_TOP_CATEGORIES),
-      /** Where the money went this month, by who was paid. */
-      topPayees: topPayeeRows.map((r) => ({
-        payee: r.payee as string,
-        expenseMinor: minorToString(r._sum.amountMinor ?? 0n),
-        transactionCount: r._count._all,
-      })),
+      /** Where the money went this month, by who was paid (grouped after decrypt). */
+      topPayees: (() => {
+        const byPayee = new Map<string, { sum: bigint; count: number }>();
+        for (const r of topPayeeRows) {
+          const name = (r.payee ?? '').trim();
+          if (!name) continue;
+          const prev = byPayee.get(name) ?? { sum: 0n, count: 0 };
+          prev.sum += r.amountMinor;
+          prev.count += 1;
+          byPayee.set(name, prev);
+        }
+        return [...byPayee.entries()]
+          .sort((a, b) => (b[1].sum > a[1].sum ? 1 : b[1].sum < a[1].sum ? -1 : 0))
+          .slice(0, HOME_TOP_PAYEES)
+          .map(([payee, stats]) => ({
+            payee,
+            expenseMinor: minorToString(stats.sum),
+            transactionCount: stats.count,
+          }));
+      })(),
       recentTransactions: recentRows.map(
         serializeTransaction,
       ) as TransactionView[],

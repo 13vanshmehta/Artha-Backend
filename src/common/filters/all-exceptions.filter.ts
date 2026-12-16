@@ -122,28 +122,44 @@ export class AllExceptionsFilter implements ExceptionFilter {
         errorCode = this.defaultErrorCodeForStatus(status);
       }
     } else {
-      const mapped = mapPrismaError(exception);
-      const errStack =
-        exception instanceof Error ? exception.stack : String(exception);
+      const maybeBodyParserErr = exception as {
+        type?: string;
+        status?: number;
+        statusCode?: number;
+      };
+      if (maybeBodyParserErr?.type === 'entity.too.large') {
+        status = HttpStatus.PAYLOAD_TOO_LARGE;
+        errorCode = 'PAYLOAD_TOO_LARGE';
+        message =
+          'The uploaded image or request is too large. Please choose a smaller image.';
+      } else if (maybeBodyParserErr?.type === 'entity.parse.failed') {
+        status = HttpStatus.BAD_REQUEST;
+        errorCode = 'INVALID_JSON';
+        message = 'The request body could not be parsed as valid JSON.';
+      } else {
+        const mapped = mapPrismaError(exception);
+        const errStack =
+          exception instanceof Error ? exception.stack : String(exception);
 
-      if (process.env.NODE_ENV !== 'test') {
-        this.logger.error(
-          `Unhandled error on ${request.method} ${request.url}: ${mapped?.logHint ?? ''}${mapped?.logHint ? '\n' : ''}${errStack}`,
-        );
-      }
+        if (process.env.NODE_ENV !== 'test') {
+          this.logger.error(
+            `Unhandled error on ${request.method} ${request.url}: ${mapped?.logHint ?? ''}${mapped?.logHint ? '\n' : ''}${errStack}`,
+          );
+        }
 
-      if (mapped) {
-        // Prisma messages embed absolute source paths and a snippet of the calling
-        // service, so they are never echoed to the client — not even in development.
-        status = mapped.status;
-        errorCode = mapped.errorCode;
-        message = mapped.message;
-      } else if (
-        process.env.NODE_ENV !== 'production' &&
-        exception instanceof Error
-      ) {
-        message = exception.message;
-        details = { stack: exception.stack };
+        if (mapped) {
+          // Prisma messages embed absolute source paths and a snippet of the calling
+          // service, so they are never echoed to the client — not even in development.
+          status = mapped.status;
+          errorCode = mapped.errorCode;
+          message = mapped.message;
+        } else if (
+          process.env.NODE_ENV !== 'production' &&
+          exception instanceof Error
+        ) {
+          message = exception.message;
+          details = { stack: exception.stack };
+        }
       }
     }
 

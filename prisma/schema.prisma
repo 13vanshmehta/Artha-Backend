@@ -87,13 +87,13 @@ model User {
   displayName        String
   username           String?    @db.VarChar(30)
   normalizedUsername String?    @unique @db.VarChar(30)
-  bio                String?    @db.VarChar(200)
+  bio                String?    @db.Text
   usernameUpdatedAt  DateTime?  @db.Timestamptz(3)
   email              String
   normalizedEmail    String     @unique
   phoneNumber        String?
   /// UPI VPA (e.g. name@okhdfc). Shown only to people the user has a balance with, to pay them.
-  upiId              String?    @db.VarChar(100)
+  upiId              String?    @db.Text
   /// IANA zone that defines "today", "this month", etc. for this user's data.
   timezone           String     @default("Asia/Kolkata")
   emailVerifiedAt    DateTime?
@@ -265,7 +265,7 @@ model SecurityEvent {
 model ExpenseGroup {
   id                     String        @id @default(uuid()) @db.Uuid
   name                   String        @db.VarChar(80)
-  description            String?       @db.VarChar(300)
+  description            String?       @db.Text
   category               GroupCategory @default(OTHER)
   imageUrl               String?       @db.Text
   currency               String        @default("INR") @db.Char(3)
@@ -333,7 +333,7 @@ model Account {
   name                String      @db.VarChar(60)
   type                AccountType
   /// Bank or provider, e.g. "HDFC Bank" or "Amazon Pay". Display only.
-  institution         String?     @db.VarChar(60)
+  institution         String?     @db.Text
   currency            String      @default("INR") @db.Char(3)
   /// May be negative (e.g. a credit card that already carries a balance owed).
   openingBalanceMinor BigInt      @default(0)
@@ -423,8 +423,8 @@ model Transaction {
   /// set, paymentMethod always equals its method.
   paymentInstrumentId  String?              @db.Uuid
   occurredAt           DateTime             @db.Timestamptz(3)
-  payee                String?              @db.VarChar(120)
-  note                 String?              @db.VarChar(500)
+  payee                String?              @db.Text
+  note                 String?              @db.Text
   /// REFUND only: the EXPENSE being refunded.
   relatedTransactionId String?              @db.Uuid
   source               TransactionSource    @default(MANUAL)

@@ -37,6 +37,7 @@ export interface ValidatedEnvConfig {
   APPLE_CLIENT_IDS: string[];
   UPSTASH_REDIS_REST_URL: string;
   UPSTASH_REDIS_REST_TOKEN: string;
+  DATA_ENCRYPTION_KEY: string;
 }
 
 const DEV_FALLBACK_JWT_SECRET =
@@ -304,5 +305,6 @@ export function validateEnvironment(
     ]),
     UPSTASH_REDIS_REST_URL: readString(rawEnv.UPSTASH_REDIS_REST_URL, ''),
     UPSTASH_REDIS_REST_TOKEN: readString(rawEnv.UPSTASH_REDIS_REST_TOKEN, ''),
+    DATA_ENCRYPTION_KEY: readString(rawEnv.DATA_ENCRYPTION_KEY, ''),
   };
 }

@@ -5,7 +5,7 @@ import { configureArthaApp } from './app.setup';
 import { ValidatedEnvConfig } from './config/env.validation';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { bodyParser: false });
   configureArthaApp(app);
 
   const configService = app.get(ConfigService<ValidatedEnvConfig, true>);
