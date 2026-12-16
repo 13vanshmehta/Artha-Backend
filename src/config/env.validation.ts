@@ -35,6 +35,8 @@ export interface ValidatedEnvConfig {
   GOOGLE_WEB_CLIENT_ID: string;
   GOOGLE_OAUTH_CLIENT_IDS: string[];
   APPLE_CLIENT_IDS: string[];
+  UPSTASH_REDIS_REST_URL: string;
+  UPSTASH_REDIS_REST_TOKEN: string;
 }
 
 const DEV_FALLBACK_JWT_SECRET =
@@ -300,5 +302,7 @@ export function validateEnvironment(
       'com.artha.app',
       'com.frontend',
     ]),
+    UPSTASH_REDIS_REST_URL: readString(rawEnv.UPSTASH_REDIS_REST_URL, ''),
+    UPSTASH_REDIS_REST_TOKEN: readString(rawEnv.UPSTASH_REDIS_REST_TOKEN, ''),
   };
 }

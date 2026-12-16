@@ -8,8 +8,19 @@ on:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 8
     steps:
-      - name: Ping Artha backend /health/ready
+      - name: Ping Artha backend /health/ready with random jitter
         run: |
-          curl -fsS --max-time 15 https://aartha-backend.vercel.app/health/ready
+          # Random delay between 15 and 270 seconds (spreads pings irregularly across ~1–9 min intervals)
+          DELAY=$(( (RANDOM % 256) + 15 ))
+          echo "Sleeping ${DELAY}s before health ping..."
+          sleep "${DELAY}"
+          RESPONSE=$(curl -sS -w "\n%{http_code} %{time_total}s" --max-time 20 https://aartha-backend.vercel.app/health/ready)
+          echo "${RESPONSE}"
+          HTTP_CODE=$(echo "${RESPONSE}" | tail -n1 | awk '{print $1}')
+          if [ "${HTTP_CODE}" != "200" ]; then
+            echo "First attempt returned ${HTTP_CODE}, retrying once in 3s..."
+            sleep 3
+            curl -fsS --max-time 20 https://aartha-backend.vercel.app/health/ready
+          fi
