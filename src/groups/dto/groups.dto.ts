@@ -35,7 +35,10 @@ export class CreateGroupDto {
   @ApiPropertyOptional({ example: 'https://cdn.artha.app/groups/flat.png' })
   @IsOptional()
   @IsString()
-  @MaxLength(500_000)
+  @MaxLength(1_800_000)
+  @Matches(/^(?:https?:\/\/.+|data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=\s]+)?$/i, {
+    message: 'imageUrl must be an http(s) URL or a valid base64 image.',
+  })
   imageUrl?: string;
 
   @ApiPropertyOptional({ example: 'INR' })
@@ -84,7 +87,10 @@ export class UpdateGroupDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
-  @MaxLength(500_000)
+  @MaxLength(1_800_000)
+  @Matches(/^(?:https?:\/\/.+|data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=\s]+)?$/i, {
+    message: 'imageUrl must be an http(s) URL or a valid base64 image.',
+  })
   imageUrl?: string | null;
 
   @ApiPropertyOptional()
