@@ -4,6 +4,8 @@ import { AccountsService } from './accounts/accounts.service';
 import { PaymentInstrumentsService } from './accounts/payment-instruments.service';
 import { AnalyticsController } from './analytics/analytics.controller';
 import { AnalyticsService } from './analytics/analytics.service';
+import { InsightsController } from './insights/insights.controller';
+import { InsightsService } from './insights/insights.service';
 import { CategoriesController } from './categories/categories.controller';
 import { CategoriesService } from './categories/categories.service';
 import { TransactionsController } from './transactions/transactions.controller';
@@ -20,6 +22,7 @@ import { TransactionsService } from './transactions/transactions.service';
     CategoriesController,
     TransactionsController,
     AnalyticsController,
+    InsightsController,
   ],
   providers: [
     AccountsService,
@@ -27,6 +30,7 @@ import { TransactionsService } from './transactions/transactions.service';
     CategoriesService,
     TransactionsService,
     AnalyticsService,
+    InsightsService,
   ],
   exports: [TransactionsService, AccountsService, CategoriesService],
 })

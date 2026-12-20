@@ -31,7 +31,8 @@ import {
   TRANSACTION_INCLUDE,
   TransactionView,
 } from '../transactions/transaction.serializer';
-import { GroupBy, SummaryQueryDto } from './analytics.dto';
+import { GroupBy, SummaryQueryDto, UpsertSpendGoalDto } from './analytics.dto';
+import { analyzeSpendGoal, SpendGoalAnalysisView } from './spend-goal';
 
 const MAX_SUMMARY_DAYS = 1100;
 const MAX_BUCKETS: Record<GroupBy, number> = { DAY: 366, WEEK: 160, MONTH: 40 };
@@ -255,6 +256,7 @@ export class AnalyticsService {
       topPayeeRows,
       recentRows,
       accounts,
+      spendGoalRow,
     ] = await Promise.all([
       this.totals(userId, currency, month),
       this.totals(userId, currency, today),
@@ -275,6 +277,7 @@ export class AnalyticsService {
         include: TRANSACTION_INCLUDE,
       }),
       this.accounts.list(userId, false),
+      this.safeFindSpendGoal(userId, currency),
     ]);
 
     const inCurrency = accounts.filter((a) => a.currency === currency);
@@ -396,7 +399,109 @@ export class AnalyticsService {
           accountCount: byType.get(t)!.count,
         })),
       },
+      /** Per-user monthly spending goal analyzed against this month's real net spend. */
+      spendGoal: spendGoalRow
+        ? analyzeSpendGoal({
+            currency: spendGoalRow.currency,
+            monthlyLimitMinor: spendGoalRow.monthlyLimitMinor,
+            netSpentMinor: monthNetSpending,
+            daysElapsed,
+            daysInMonth,
+            updatedAt: spendGoalRow.updatedAt,
+          })
+        : null,
     };
+  }
+
+  /** Fetch the user's current monthly spend goal + live server-side analysis. */
+  async getSpendGoal(
+    userId: string,
+    timezone: string,
+    currency = 'INR',
+    now = new Date(),
+  ): Promise<{ goal: SpendGoalAnalysisView | null }> {
+    const goalRow = await this.safeFindSpendGoal(userId, currency);
+    if (!goalRow) return { goal: null };
+    return {
+      goal: await this.buildSpendGoalAnalysis(userId, timezone, goalRow, now),
+    };
+  }
+
+  /** Create or update the user's monthly spend goal and return live analysis. */
+  async upsertSpendGoal(
+    userId: string,
+    timezone: string,
+    dto: UpsertSpendGoalDto,
+    now = new Date(),
+  ): Promise<{ goal: SpendGoalAnalysisView }> {
+    const currency = dto.currency ?? 'INR';
+    const goalRow = await this.prisma.spendGoal.upsert({
+      where: { userId_currency: { userId, currency } },
+      create: {
+        userId,
+        currency,
+        monthlyLimitMinor: dto.monthlyLimitMinor,
+      },
+      update: {
+        monthlyLimitMinor: dto.monthlyLimitMinor,
+      },
+    });
+    return {
+      goal: await this.buildSpendGoalAnalysis(userId, timezone, goalRow, now),
+    };
+  }
+
+  /** Remove the user's monthly spend goal for a currency (idempotent). */
+  async deleteSpendGoal(
+    userId: string,
+    currency = 'INR',
+  ): Promise<{ goal: null }> {
+    await this.prisma.spendGoal.deleteMany({
+      where: { userId, currency },
+    });
+    return { goal: null };
+  }
+
+  private async safeFindSpendGoal(userId: string, currency: string) {
+    try {
+      return await this.prisma.spendGoal.findUnique({
+        where: { userId_currency: { userId, currency } },
+      });
+    } catch (err: any) {
+      // Tolerate un-migrated table (P2021) so /home remains available during rollout.
+      if (err?.code === 'P2021') return null;
+      throw err;
+    }
+  }
+
+  private async buildSpendGoalAnalysis(
+    userId: string,
+    timezone: string,
+    goalRow: {
+      currency: string;
+      monthlyLimitMinor: bigint;
+      updatedAt: Date;
+    },
+    now: Date,
+  ): Promise<SpendGoalAnalysisView> {
+    const month = resolveClosedRange({ period: 'THIS_MONTH' }, timezone, {
+      defaultPeriod: 'THIS_MONTH',
+      maxDays: 31,
+      now,
+    });
+    const monthTotals = await this.totals(userId, goalRow.currency, month);
+    const monthNetSpending = monthTotals.expense - monthTotals.refunds;
+    const daysElapsed = daysBetween(month.from, month.today) + 1;
+    const daysInMonth = daysBetween(month.from, month.to) + 1;
+
+    return analyzeSpendGoal({
+      currency: goalRow.currency,
+      monthlyLimitMinor: goalRow.monthlyLimitMinor,
+      netSpentMinor: monthNetSpending,
+      daysElapsed,
+      daysInMonth,
+      updatedAt: goalRow.updatedAt,
+    });
   }
 
   private rangeView(range: ResolvedRange) {

@@ -125,6 +125,7 @@ model User {
   blocksInitiated             UserBlock[]                  @relation("Blocker")
   blocksReceived              UserBlock[]                  @relation("Blocked")
   notifications               Notification[]
+  spendGoals                  SpendGoal[]
 
   @@index([status])
   @@index([isActive])
@@ -1188,4 +1189,19 @@ model OptimizationAuditEvent {
   plan DebtOptimizationPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
 
   @@index([planId, createdAt(sort: Asc)])
+}
+
+/// Per-user monthly spending cap (goal) per currency, stored in exact minor units (paise).
+model SpendGoal {
+  id                String   @id @default(uuid()) @db.Uuid
+  userId            String   @db.Uuid
+  currency          String   @default("INR") @db.VarChar(3)
+  monthlyLimitMinor BigInt
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, currency])
+  @@index([userId])
 }

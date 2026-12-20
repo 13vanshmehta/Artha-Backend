@@ -1,6 +1,10 @@
-import { ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import { IsIn, IsOptional, Matches } from 'class-validator';
+import {
+  IsPositiveMinorAmount,
+  toMinorUnits,
+} from '../../common/money/money';
 import { DateRangeQueryDto } from '../shared/date-range';
 
 export const GROUP_BY = ['DAY', 'WEEK', 'MONTH'] as const;
@@ -33,6 +37,24 @@ export class SummaryQueryDto extends DateRangeQueryDto {
   @Transform(upper)
   @IsIn(GROUP_BY as unknown as string[])
   groupBy?: GroupBy;
+
+  @ApiPropertyOptional({ default: 'INR' })
+  @IsOptional()
+  @Transform(upper)
+  @Matches(/^[A-Z]{3}$/, {
+    message: 'currency must be a 3-letter ISO 4217 code.',
+  })
+  currency?: string;
+}
+
+export class UpsertSpendGoalDto {
+  @ApiProperty({
+    description: 'Monthly spending cap in integer minor units (e.g. "1000000" for ₹10,000).',
+    example: '1000000',
+  })
+  @Transform(toMinorUnits)
+  @IsPositiveMinorAmount()
+  monthlyLimitMinor!: bigint;
 
   @ApiPropertyOptional({ default: 'INR' })
   @IsOptional()
