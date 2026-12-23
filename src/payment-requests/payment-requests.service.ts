@@ -444,25 +444,108 @@ export class PaymentRequestsService {
     const { paymentRequest: r } = await this.getById(userId, id);
     if (userId !== r.debtorId || r.status !== 'ACTIVE')
       throw new ForbiddenException('Payment unavailable');
+    const symbol = r.currency === 'INR' ? '₹' : `${r.currency} `;
+    const major = Number(r.amountMinor) / 100;
+    const formattedAmount = `${symbol}${major.toLocaleString('en-IN', {
+      minimumFractionDigits: major % 1 === 0 ? 0 : 2,
+      maximumFractionDigits: 2,
+    })}`;
+    const now = new Date();
     await this.prisma.$transaction(async (tx) => {
       const changed = await tx.paymentRequest.updateMany({
         where: { id, status: 'ACTIVE', paidReportedAt: null },
-        data: { paidReportedAt: new Date() },
+        data: { paidReportedAt: now },
       });
       if (changed.count)
         await tx.notification.create({
           data: {
             userId: r.creditorId,
+            actorId: r.debtorId,
+            groupId: r.groupId ?? null,
+            expenseId: r.expenseId ?? null,
             type: 'PAYMENT_REMINDER',
-            title: 'Check your account',
-            body:
-              r.debtor!.displayName +
-              ' reported a payment. Verify receipt before recording it in Groups.',
-            dedupeKey: 'reported:' + id,
+            title: `Confirm payment (${formattedAmount})`,
+            body: `${r.debtor?.displayName ?? 'A friend'} says they paid ${formattedAmount}. Tap to confirm or decline in Groups.`,
+            deepLink: '/groups/confirmations',
+            dedupeKey: `reported:${id}:${now.getTime()}`,
           },
         });
     });
-    return { reported: true };
+    return {
+      reported: true,
+      id,
+      creditorName: r.creditor?.displayName ?? 'them',
+    };
+  }
+
+  async reportPaidForPerson(
+    debtorId: string,
+    dto: { creditorId: string; groupId?: string; currency?: string },
+  ) {
+    if (dto.creditorId === debtorId) {
+      throw new BadRequestException({
+        errorCode: 'SELF_PAYMENT_REQUEST',
+        message: 'You cannot report a payment to yourself.',
+      });
+    }
+    const currency = (dto.currency ?? 'INR').toUpperCase();
+    const existing = await this.prisma.paymentRequest.findFirst({
+      where: {
+        creditorId: dto.creditorId,
+        debtorId,
+        groupId: dto.groupId ?? null,
+        currency,
+        status: PaymentRequestStatus.ACTIVE,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    const reqId = existing
+      ? existing.id
+      : (
+          await this.createPaymentRequest(dto.creditorId, {
+            debtorId,
+            groupId: dto.groupId,
+            currency,
+          })
+        ).paymentRequest.id;
+    return this.reportPaid(debtorId, reqId);
+  }
+
+  async dismissPaid(userId: string, id: string) {
+    const { paymentRequest: r } = await this.getById(userId, id);
+    if (userId !== r.creditorId || r.status !== 'ACTIVE') {
+      throw new ForbiddenException('Only the recipient can decline this confirmation.');
+    }
+    const symbol = r.currency === 'INR' ? '₹' : `${r.currency} `;
+    const major = Number(r.amountMinor) / 100;
+    const formattedAmount = `${symbol}${major.toLocaleString('en-IN', {
+      minimumFractionDigits: major % 1 === 0 ? 0 : 2,
+      maximumFractionDigits: 2,
+    })}`;
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.paymentRequest.updateMany({
+        where: { id, status: 'ACTIVE', paidReportedAt: { not: null } },
+        data: { paidReportedAt: null },
+      });
+      if (changed.count) {
+        await tx.notification.create({
+          data: {
+            userId: r.debtorId,
+            actorId: r.creditorId,
+            groupId: r.groupId ?? null,
+            expenseId: r.expenseId ?? null,
+            type: 'PAYMENT_REMINDER',
+            title: 'Payment not received',
+            body: `${r.creditor?.displayName ?? 'Recipient'} could not confirm your ${formattedAmount} payment. Please check and try again.`,
+            deepLink: r.groupId ? `/groups/${r.groupId}` : '/groups',
+            dedupeKey: `dismissed:${id}:${now.getTime()}`,
+          },
+        });
+      }
+    });
+    return { dismissed: true, id };
   }
 
   async getById(userId: string, id: string) {

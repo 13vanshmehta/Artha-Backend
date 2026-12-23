@@ -18,6 +18,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import {
   CreatePaymentReminderDto,
   CreatePaymentRequestDto,
+  ReportPaidForPersonDto,
   UpdatePaymentReminderStatusDto,
 } from './dto/payment-requests.dto';
 import { PaymentRequestsService } from './payment-requests.service';
@@ -77,12 +78,35 @@ export class PaymentRequestsController {
     return this.service.getById(user.userId, id);
   }
 
+  @Post('report-paid-person')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @ApiOperation({
+    summary: 'Debtor notifies creditor that they paid, asking for confirmation',
+  })
+  reportPaidForPerson(
+    @CurrentUser() user: AuthenticatedPrincipal,
+    @Body() dto: ReportPaidForPersonDto,
+  ) {
+    return this.service.reportPaidForPerson(user.userId, dto);
+  }
+
   @Post(':id/report-paid')
   report(
     @CurrentUser() user: AuthenticatedPrincipal,
     @Param('id', new ParseUUIDPipe()) id: string,
   ) {
     return this.service.reportPaid(user.userId, id);
+  }
+
+  @Post(':id/dismiss-paid')
+  @ApiOperation({
+    summary: 'Creditor declines a reported payment claim (not received)',
+  })
+  dismissPaid(
+    @CurrentUser() user: AuthenticatedPrincipal,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ) {
+    return this.service.dismissPaid(user.userId, id);
   }
   @Post(':id/cancel')
   @ApiOperation({ summary: 'Cancel an active payment request' })

@@ -55,3 +55,22 @@ export class UpdatePaymentReminderStatusDto {
   @IsEnum(ReminderStatus)
   status!: ReminderStatus;
 }
+
+export class ReportPaidForPersonDto {
+  @ApiProperty({
+    description: 'Creditor user ID who should confirm receiving payment',
+  })
+  @IsUUID()
+  creditorId!: string;
+
+  @ApiPropertyOptional({ description: 'Optional group scope' })
+  @IsOptional()
+  @IsUUID()
+  groupId?: string;
+
+  @ApiPropertyOptional({ example: 'INR' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(3)
+  currency?: string;
+}
