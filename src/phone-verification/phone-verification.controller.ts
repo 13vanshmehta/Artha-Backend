@@ -87,6 +87,54 @@ export class PhoneVerificationController {
   }
 }
 
+const CALLBACK_ERRORS: Record<string, { heading: string; message: string }> = {
+  PHONE_MISMATCH: {
+    heading: "Phone number doesn't match",
+    message:
+      'Your Telegram account uses a different number. Return to Artha and enter the mobile number linked to your Telegram account.',
+  },
+  PHONE_NOT_VERIFIED: {
+    heading: 'Phone number not shared',
+    message:
+      'Telegram did not share a verified phone number. Return to Artha, try again, and allow phone access.',
+  },
+  CANCELLED: {
+    heading: 'Verification cancelled',
+    message:
+      'You cancelled the Telegram authorization. Return to Artha whenever you are ready to try again.',
+  },
+  CODE_REJECTED: {
+    heading: 'Authorization failed',
+    message:
+      'Telegram rejected this authorization code. Return to Artha and start verification again.',
+  },
+  INVALID_TOKEN: {
+    heading: 'Verification could not be trusted',
+    message:
+      'Telegram returned an invalid verification response. Return to Artha and try again.',
+  },
+  PROVIDER_UNAVAILABLE: {
+    heading: 'Telegram unavailable',
+    message:
+      'Could not reach Telegram right now. Return to Artha and try again in a moment.',
+  },
+  EXPIRED: {
+    heading: 'Link expired or already used',
+    message:
+      'This verification session has expired or was already completed. Return to Artha to start a new one.',
+  },
+  INVALID_STATE: {
+    heading: 'Invalid verification link',
+    message:
+      'This link is incomplete or invalid. Open Artha and start mobile verification again.',
+  },
+  NOT_CONFIGURED: {
+    heading: 'Verification unavailable',
+    message:
+      'Telegram verification is currently unavailable. Please try again later.',
+  },
+};
+
 @Controller('auth/telegram')
 export class TelegramCallbackController {
   constructor(private readonly service: PhoneVerificationService) {}
@@ -97,23 +145,25 @@ export class TelegramCallbackController {
     @Res() response: Response,
   ) {
     const { state, code, error } = query;
-    const verified =
-      typeof state === 'string' &&
-      (await this.service.callback(
-        state,
-        typeof code === 'string' ? code : undefined,
-        error === undefined
-          ? undefined
-          : error === 'access_denied'
-            ? 'access_denied'
-            : 'invalid',
-      ));
-    const heading = verified
-      ? 'Number verified'
-      : 'Verification incomplete';
+    const result =
+      typeof state === 'string'
+        ? await this.service.callback(
+            state,
+            typeof code === 'string' ? code : undefined,
+            error === undefined
+              ? undefined
+              : error === 'access_denied'
+                ? 'access_denied'
+                : 'invalid',
+          )
+        : { ok: false, reason: 'INVALID_STATE' };
+    const verified = result.ok;
+    const errorCopy =
+      CALLBACK_ERRORS[result.reason || ''] || CALLBACK_ERRORS.EXPIRED;
+    const heading = verified ? 'Number verified' : errorCopy.heading;
     const message = verified
-      ? 'Return to Artha to confirm your mobile number.'
-      : 'Return to Artha to check your verification or try again.';
+      ? 'Return to Artha to finish linking your mobile number.'
+      : errorCopy.message;
     const iconBg = verified ? '#DCFCE7' : '#FEF3C7';
     const iconBgDark = verified ? 'rgba(34,197,94,0.16)' : 'rgba(245,158,11,0.16)';
     const iconColor = verified ? '#16A34A' : '#D97706';

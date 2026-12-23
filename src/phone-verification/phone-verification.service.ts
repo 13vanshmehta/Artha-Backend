@@ -213,8 +213,17 @@ export class PhoneVerificationService {
     return { ...result, authorizationUrl };
   }
 
-  async callback(state: string, code?: string, error?: string) {
-    if (!this.telegram.enabled || !/^[\w-]{43}$/.test(state)) return false;
+  async callback(
+    state: string,
+    code?: string,
+    error?: string,
+  ): Promise<{ ok: boolean; reason?: string }> {
+    if (!this.telegram.enabled) {
+      return { ok: false, reason: 'NOT_CONFIGURED' };
+    }
+    if (!/^[\w-]{43}$/.test(state)) {
+      return { ok: false, reason: 'INVALID_STATE' };
+    }
     const stateHash = digest(state);
     const now = new Date();
     const sessions = this.prisma.telegramPhoneSession;
@@ -227,13 +236,17 @@ export class PhoneVerificationService {
         user: { status: 'ACTIVE', isActive: true, deletedAt: null },
       },
     });
-    if (!row?.pkceVerifier) return false;
+    if (!row?.pkceVerifier) {
+      return { ok: false, reason: 'EXPIRED' };
+    }
     const where = { id: row.id, expiresAt: { gt: now } };
     const claimed = await sessions.updateMany({
       where: { ...where, status: 'PENDING' },
       data: { status: 'PROCESSING', pkceVerifier: null },
     });
-    if (!claimed.count) return false;
+    if (!claimed.count) {
+      return { ok: false, reason: 'EXPIRED' };
+    }
 
     let evidence: { phone: string; subject: string } | undefined;
     let reason = error === 'access_denied' ? 'CANCELLED' : 'CODE_REJECTED';
@@ -270,7 +283,10 @@ export class PhoneVerificationService {
             failureReason: reason,
           },
     });
-    return !!evidence && updated.count === 1;
+    if (evidence && updated.count === 1) {
+      return { ok: true };
+    }
+    return { ok: false, reason: evidence ? 'EXPIRED' : reason };
   }
 
   async confirm(actor: AuthenticatedPrincipal, id: string) {
