@@ -91,7 +91,11 @@ model User {
   usernameUpdatedAt  DateTime?  @db.Timestamptz(3)
   email              String
   normalizedEmail    String     @unique
-  phoneNumber        String?
+  phoneNumber             String?
+  /// Keyed HMAC-SHA256 of the normalized E.164 phone number for @unique ownership and indexed matching alongside encrypted phoneNumber.
+  phoneNumberHash         String?                  @unique @db.Char(64)
+  phoneVerifiedAt         DateTime?                @db.Timestamptz(3)
+  phoneVerificationMethod PhoneVerificationMethod?
   /// UPI VPA (e.g. name@okhdfc). Shown only to people the user has a balance with, to pay them.
   upiId              String?    @db.Text
   /// IANA zone that defines "today", "this month", etc. for this user's data.
@@ -126,6 +130,14 @@ model User {
   blocksReceived              UserBlock[]                  @relation("Blocked")
   notifications               Notification[]
   spendGoals                  SpendGoal[]
+  phoneVerificationRequests   PhoneVerificationRequest[] @relation("PhoneVerificationUser")
+  phoneVerificationsReviewed  PhoneVerificationRequest[] @relation("PhoneVerificationReviewer")
+  friendInvitationsSent       FriendInvitation[]         @relation("FriendInviter")
+  friendInvitationsAccepted   FriendInvitation[]         @relation("FriendAcceptor")
+  paymentRequestsAsCreditor   PaymentRequest[]           @relation("PaymentRequestCreditor")
+  paymentRequestsAsDebtor     PaymentRequest[]           @relation("PaymentRequestDebtor")
+  paymentRemindersSent        PaymentReminder[]          @relation("PaymentReminderSender")
+  paymentRemindersReceived    PaymentReminder[]          @relation("PaymentReminderRecipient")
 
   @@index([status])
   @@index([isActive])
@@ -1204,4 +1216,150 @@ model SpendGoal {
 
   @@unique([userId, currency])
   @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp Mobile Verification, Friend Invitations & Payment Request Links
+// ---------------------------------------------------------------------------
+
+enum PhoneVerificationMethod {
+  WHATSAPP_MANUAL
+  WHATSAPP_INBOUND
+}
+
+enum PhoneVerificationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  CANCELLED
+}
+
+enum PaymentRequestStatus {
+  ACTIVE
+  SETTLED
+  EXPIRED
+  CANCELLED
+  SUPERSEDED
+}
+
+enum ReminderChannel {
+  WHATSAPP
+  SHARE
+  COPY
+}
+
+enum ReminderStatus {
+  CREATED
+  WHATSAPP_OPENED
+  USER_CONFIRMED_SENT
+  CANCELLED
+  FAILED
+}
+
+model PhoneVerificationRequest {
+  ipHash String? @db.Char(64)
+  @@index([ipHash, createdAt])
+  id                String                  @id @default(uuid()) @db.Uuid
+  userId            String                  @db.Uuid
+  /// Encrypted at rest via field-encryption middleware (AES-256-GCM).
+  phoneNumber       String                  @db.Text
+  /// Keyed HMAC-SHA256 of normalized E.164 number for uniqueness/indexing without exposing plaintext.
+  phoneNumberHash   String                  @db.Char(64)
+  /// Keyed HMAC-SHA256 of the single-use verification challenge (e.g. AR-8XK92P7M4Q6W).
+  challengeHash     String                  @unique @db.Char(64)
+  status            PhoneVerificationStatus @default(PENDING)
+  expiresAt         DateTime                @db.Timestamptz(3)
+  resendAvailableAt DateTime                @db.Timestamptz(3)
+  approvedAt        DateTime?               @db.Timestamptz(3)
+  rejectedAt        DateTime?               @db.Timestamptz(3)
+  reviewedById      String?                 @db.Uuid
+  rejectionReason   String?                 @db.VarChar(300)
+  createdAt         DateTime                @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime                @updatedAt @db.Timestamptz(3)
+
+  user       User  @relation("PhoneVerificationUser", fields: [userId], references: [id], onDelete: Cascade)
+  reviewedBy User? @relation("PhoneVerificationReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([userId, status])
+  @@index([phoneNumberHash, status])
+  @@index([status, expiresAt])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+model FriendInvitation {
+  id               String           @id @default(uuid()) @db.Uuid
+  inviterId        String           @db.Uuid
+  tokenHash        String           @unique @db.Char(64)
+  inviteePhoneHash String?          @db.Char(64)
+  status           InvitationStatus @default(PENDING)
+  maxUses          Int              @default(1)
+  useCount         Int              @default(0)
+  expiresAt        DateTime         @db.Timestamptz(3)
+  acceptedById     String?          @db.Uuid
+  respondedAt      DateTime?        @db.Timestamptz(3)
+  revokedAt        DateTime?        @db.Timestamptz(3)
+  createdAt        DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime         @updatedAt @db.Timestamptz(3)
+
+  inviter    User  @relation("FriendInviter", fields: [inviterId], references: [id], onDelete: Cascade)
+  acceptedBy User? @relation("FriendAcceptor", fields: [acceptedById], references: [id], onDelete: SetNull)
+
+  @@index([inviterId, status])
+  @@index([expiresAt])
+}
+
+model PaymentRequest {
+  planId String? @db.Uuid
+  edgeId String? @db.VarChar(80)
+  paidReportedAt DateTime? @db.Timestamptz(3)
+  id                  String               @id @default(uuid()) @db.Uuid
+  creditorId          String               @db.Uuid
+  debtorId            String               @db.Uuid
+  groupId             String?              @db.Uuid
+  expenseId           String?              @db.Uuid
+  settlementId        String?              @db.Uuid
+  currency            String               @default("INR") @db.Char(3)
+  amountMinor         BigInt
+  originalAmountMinor BigInt?
+  adjustmentMinor     BigInt?
+  tokenHash           String               @unique @db.Char(64)
+  status              PaymentRequestStatus @default(ACTIVE)
+  contextLabel        String?              @db.VarChar(140)
+  smartSettleNote     String?              @db.VarChar(400)
+  expiresAt           DateTime             @db.Timestamptz(3)
+  settledAt           DateTime?            @db.Timestamptz(3)
+  cancelledAt         DateTime?            @db.Timestamptz(3)
+  createdAt           DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime             @updatedAt @db.Timestamptz(3)
+
+  creditor  User              @relation("PaymentRequestCreditor", fields: [creditorId], references: [id], onDelete: Cascade)
+  debtor    User              @relation("PaymentRequestDebtor", fields: [debtorId], references: [id], onDelete: Cascade)
+  reminders PaymentReminder[]
+
+  @@index([creditorId, status, createdAt(sort: Desc)])
+  @@index([debtorId, status, createdAt(sort: Desc)])
+  @@index([groupId, status])
+  @@index([expiresAt])
+}
+
+model PaymentReminder {
+  id                String          @id @default(uuid()) @db.Uuid
+  paymentRequestId  String          @db.Uuid
+  initiatedById     String          @db.Uuid
+  recipientId       String          @db.Uuid
+  channel           ReminderChannel @default(WHATSAPP)
+  tone              String?         @db.VarChar(20)
+  amountMinor       BigInt
+  currency          String          @default("INR") @db.Char(3)
+  status            ReminderStatus  @default(CREATED)
+  initiatedAt       DateTime        @default(now()) @db.Timestamptz(3)
+  confirmedByUserAt DateTime?       @db.Timestamptz(3)
+
+  paymentRequest PaymentRequest @relation(fields: [paymentRequestId], references: [id], onDelete: Cascade)
+  initiatedBy    User           @relation("PaymentReminderSender", fields: [initiatedById], references: [id], onDelete: Cascade)
+  recipient      User           @relation("PaymentReminderRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@index([paymentRequestId, initiatedAt(sort: Desc)])
+  @@index([initiatedById, recipientId, status, confirmedByUserAt(sort: Desc)])
 }

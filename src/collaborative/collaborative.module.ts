@@ -45,7 +45,7 @@ import { SmartSettleService } from './smart-settle/smart-settle.service';
     ExtrasService,
     SmartSettleService,
   ],
-  exports: [
+  exports: [PeopleBalancesService, SmartSettleService,
     CollaborativeLedgerService,
     SharedExpensesService,
     BalancesService,

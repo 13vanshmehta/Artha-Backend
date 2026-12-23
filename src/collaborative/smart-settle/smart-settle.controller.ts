@@ -72,6 +72,11 @@ export class SmartSettleController {
     return { plan };
   }
 
+  @Get('plans')
+  async activePlans(@CurrentUser() user: AuthenticatedPrincipal) {
+    return { plans: await this.smartSettle.activePlans(user.userId) };
+  }
+
   @Get('plans/:planId')
   @ApiOperation({ summary: 'Retrieve a Smart Settle plan with staleness check' })
   async getPlan(

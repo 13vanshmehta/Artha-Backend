@@ -138,12 +138,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
         message = 'The request body could not be parsed as valid JSON.';
       } else {
         const mapped = mapPrismaError(exception);
-        const errStack =
-          exception instanceof Error ? exception.stack : String(exception);
 
         if (process.env.NODE_ENV !== 'test') {
           this.logger.error(
-            `Unhandled error on ${request.method} ${request.url}: ${mapped?.logHint ?? ''}${mapped?.logHint ? '\n' : ''}${errStack}`,
+            `Unhandled error on ${request.method} ${request.route?.path ?? '[redacted]'}: ${mapped?.logHint ?? ''}${mapped?.logHint ? '\n' : ''}${mapped ? '' : (exception instanceof Error ? exception.name : 'Error')}`,
           );
         }
 
@@ -179,7 +177,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
         requestId: request?.correlationId,
       },
       timestamp: new Date().toISOString(),
-      path: request.url,
+      path: request.route?.path ?? '[redacted]',
     });
   }
 

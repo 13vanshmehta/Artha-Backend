@@ -226,6 +226,12 @@ describe('Smart Settle & Explainable Debt Optimization (E2E)', () => {
     const planId = data(planRes).plan.id;
     expect(data(planRes).plan.status).toBe('PENDING_AUTHORIZATION');
 
+    const scope = { planId, edgeId: bToAEdge.id, debtorId: B.id, currency: 'INR' };
+    expect((await call(A).post('/payment-requests', scope)).status).toBe(400);
+    expect(data(await call(B).get('/smart-settle/plans')).plans).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: planId })]),
+    );
+
     // 4. Approve by B, C, D -> transitions to READY
     for (const member of [B, C, D]) {
       const authRes = await call(member).post(
@@ -236,6 +242,12 @@ describe('Smart Settle & Explainable Debt Optimization (E2E)', () => {
     }
     const readyPlan = await call(A).get(`/smart-settle/plans/${planId}`);
     expect(data(readyPlan).plan.status).toBe('READY');
+
+    const ordinary = await call(A).post('/payment-requests', { groupId, debtorId: B.id });
+    expect(ordinary.status).toBe(409);
+    const link = await call(A).post('/payment-requests', scope);
+    expect(link.status).toBe(201);
+    expect(data(link).paymentRequest.amountMinor).toBe('300000');
 
     // 5. Graph & explanation endpoints
     const graphRes = await call(A).get(`/smart-settle/plans/${planId}/graph`);
@@ -267,6 +279,9 @@ describe('Smart Settle & Explainable Debt Optimization (E2E)', () => {
     );
     expect(confirmRes.status).toBe(201);
     expect(data(confirmRes).plan.status).toBe('PARTIALLY_COMPLETED');
+
+    const updated = await call(B).get('/payment-requests/link/' + data(link).token);
+    expect(data(updated).paymentRequest.status).toBe('SETTLED');
 
     // 8. Audit trail
     const auditRes = await call(A).get(`/smart-settle/plans/${planId}/audit`);

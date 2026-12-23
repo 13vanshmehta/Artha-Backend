@@ -666,6 +666,22 @@ export class SmartSettleService {
       : null;
   }
 
+  activePlans(userId: string) {
+    return this.prisma.debtOptimizationPlan.findMany({
+      where: {
+        status: { in: ['PENDING_AUTHORIZATION', 'READY', 'IN_PROGRESS', 'PARTIALLY_COMPLETED'] },
+        OR: [
+          { createdById: userId },
+          { approvals: { some: { userId } } },
+          { instructions: { some: { OR: [{ fromUserId: userId }, { toUserId: userId }] } } },
+        ],
+      },
+      select: { id: true, scopeLabel: true, status: true, currency: true, updatedAt: true },
+      orderBy: { updatedAt: 'desc' },
+      take: 30,
+    });
+  }
+
   async getPlan(userId: string, planId: string) {
     const plan = await this.loadPlanAndCheckAccess(userId, planId);
     const snap = plan.snapshotPayload as unknown as {
@@ -885,6 +901,46 @@ export class SmartSettleService {
     });
 
     return this.getPlan(userId, planId);
+  }
+
+  /** An authorized plan can reroute a debt to a different payee. */
+  async assertUnplannedBalance(
+    creditorId: string,
+    debtorId: string,
+    currency: string,
+    groups: (string | null)[],
+  ) {
+    const groupIds = groups.filter((id): id is string => !!id);
+    const candidates = await this.prisma.debtOptimizationPlan.findMany({
+      where: {
+        currency,
+        status: { in: SmartSettleService.EXECUTABLE_STATUSES },
+        AND: [creditorId, debtorId].map(userId => ({ approvals: { some: { userId } } })),
+        OR: [
+          { groupIds: { hasSome: groupIds } },
+          ...(groups.includes(null) ? [{ scopeType: SmartSettleScopeType.FRIEND_DIRECT }] : []),
+        ],
+      },
+      select: { id: true },
+    });
+    for (const { id } of candidates) {
+      const plan = await this.loadPlanAndCheckAccess(creditorId, id);
+      if (SmartSettleService.EXECUTABLE_STATUSES.includes(plan.status) &&
+          !(await this.computeStaleness(plan))) {
+        throw new ConflictException({
+          errorCode: 'USE_AUTHORIZED_PLAN',
+          message: 'Open Smart Settle and view your active plans for the current payee and amount.',
+        });
+      }
+    }
+  }
+
+  async payableEdge(userId:string,planId:string,edgeId:string){
+    const plan=await this.loadPlanAndCheckAccess(userId,planId);
+    await this.assertExecutable(userId,plan);
+    const edge=plan.instructions.find(i=>i.edgeId===edgeId && i.toUserId===userId);
+    if(!edge) throw new ForbiddenException('Invalid settlement recipient');
+    return {edge,label:plan.scopeLabel};
   }
 
   private async assertExecutable(

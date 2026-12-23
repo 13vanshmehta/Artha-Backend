@@ -7,7 +7,7 @@ import {
   UserStatus,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { expandPhoneVariants } from '../common/phone/phone.utils';
+import { hashPhoneNumber,expandPhoneVariants } from '../common/phone/phone.utils';
 
 @Injectable()
 export class GuestReconciliationService {
@@ -48,11 +48,12 @@ export class GuestReconciliationService {
     }
 
     if (cleanPhone) {
-      const variants = expandPhoneVariants(cleanPhone);
-      if (variants.length > 0) {
+      const hash = hashPhoneNumber(cleanPhone);
+      if (hash) {
         return this.prisma.user.findFirst({
           where: {
-            phoneNumber: { in: variants },
+            phoneNumberHash: hash,
+            phoneVerifiedAt: { not: null },
             deletedAt: null,
             isActive: true,
             status: UserStatus.ACTIVE,
@@ -83,7 +84,7 @@ export class GuestReconciliationService {
         id: true,
         normalizedEmail: true,
         emailVerifiedAt: true,
-        phoneNumber: true,
+        phoneNumber: true,phoneVerifiedAt:true,
         status: true,
         isActive: true,
         deletedAt: true,
@@ -103,11 +104,10 @@ export class GuestReconciliationService {
     if (user.emailVerifiedAt !== null && user.normalizedEmail) {
       orClauses.push({ normalizedEmail: user.normalizedEmail });
     }
-    if (user.phoneNumber) {
+    if (user.phoneVerifiedAt && user.phoneNumber) {
       const variants = expandPhoneVariants(user.phoneNumber);
       if (variants.length > 0) {
         orClauses.push({
-          normalizedEmail: null,
           phoneNumber: { in: variants },
         });
       }

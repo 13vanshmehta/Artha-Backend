@@ -6,6 +6,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
 import { CacheModule } from './common/cache/cache.module';
+import { ClientGateGuard } from './common/guards/client-gate.guard';
 import { IpAwareThrottlerGuard } from './common/guards/ip-throttler.guard';
 import { IdempotencyModule } from './common/idempotency/idempotency.module';
 import { validateEnvironment } from './config/env.validation';
@@ -13,8 +14,11 @@ import { CollaborativeModule } from './collaborative/collaborative.module';
 import { EmailModule } from './email/email.module';
 import { GroupsModule } from './groups/groups.module';
 import { LedgerModule } from './ledger/ledger.module';
+import { PaymentRequestsModule } from './payment-requests/payment-requests.module';
+import { PhoneVerificationModule } from './phone-verification/phone-verification.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { SocialModule } from './social/social.module';
+import { WhatsAppLinksModule } from './whatsapp-links/whatsapp-links.module';
 
 @Module({
   imports: [
@@ -55,10 +59,17 @@ import { SocialModule } from './social/social.module';
     GroupsModule,
     LedgerModule,
     CollaborativeModule,
+    PhoneVerificationModule,
+    PaymentRequestsModule,
+    WhatsAppLinksModule,
   ],
   controllers: [AppController],
   providers: [
     AppService,
+    {
+      provide: APP_GUARD,
+      useClass: ClientGateGuard,
+    },
     {
       provide: APP_GUARD,
       useClass: IpAwareThrottlerGuard,

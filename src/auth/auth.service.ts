@@ -63,6 +63,8 @@ export interface SanitizedUser {
   displayName: string;
   email: string;
   phoneNumber?: string | null;
+  phoneVerified?: boolean;
+  phoneVerifiedAt?: string | null;
   upiId?: string | null;
   avatarUrl?: string | null;
   timezone: string;
@@ -2383,7 +2385,10 @@ export class AuthService {
     }
 
     if (dto.phoneNumber !== undefined) {
-      updateData.phoneNumber = dto.phoneNumber ? dto.phoneNumber.trim() : null;
+      const phone=dto.phoneNumber?.trim()||null;
+      const current=await this.prisma.user.findUniqueOrThrow({where:{id:userId},select:{phoneVerifiedAt:true,phoneNumber:true}});
+      if(current.phoneVerifiedAt && phone!==current.phoneNumber)throw new ForbiddenException('Use mobile verification to change your number.');
+      if(!current.phoneVerifiedAt)updateData.phoneNumber=phone;
     }
 
     if (dto.upiId !== undefined) {
@@ -2392,7 +2397,7 @@ export class AuthService {
     }
 
     const updated = await this.prisma.user.update({
-      where: { id: userId },
+      where: { id: userId,...(updateData.phoneNumber!==undefined?{phoneVerifiedAt:null}:{}) },
       data: updateData,
       include: {
         identities: true,
@@ -2957,7 +2962,7 @@ export class AuthService {
           username: null,
           normalizedUsername: null,
           bio: null,
-          phoneNumber: null,
+          phoneNumber: null,phoneNumberHash:null,phoneVerifiedAt:null,phoneVerificationMethod:null,
           upiId: null,
           email: anonymizedEmail,
           normalizedEmail: anonymizedEmail,
@@ -3541,6 +3546,10 @@ export class AuthService {
       displayName: user.displayName,
       email: user.email,
       phoneNumber: user.phoneNumber ?? null,
+      phoneVerified: user.phoneVerifiedAt !== null,
+      phoneVerifiedAt: user.phoneVerifiedAt
+        ? user.phoneVerifiedAt.toISOString()
+        : null,
       upiId: user.upiId ?? null,
       avatarUrl: user.avatarUrl ?? null,
       timezone: user.timezone,

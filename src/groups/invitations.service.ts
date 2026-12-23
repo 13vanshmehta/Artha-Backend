@@ -1,3 +1,5 @@
+import {ConfigService} from '@nestjs/config';
+import {ValidatedEnvConfig} from '../config/env.validation';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   BadRequestException,
@@ -34,6 +36,7 @@ function hashToken(raw: string): string {
 @Injectable()
 export class InvitationsService {
   constructor(
+    private readonly config:ConfigService<ValidatedEnvConfig,true>,
     private readonly prisma: PrismaService,
     private readonly authz: GroupAuthorizationService,
     private readonly socialService: SocialService,
@@ -131,7 +134,7 @@ export class InvitationsService {
 
     const rawToken = randomBytes(24).toString('base64url');
     const tokenHash = hashToken(rawToken);
-    const expiresInDays = dto.expiresInDays ?? 7;
+    const expiresInDays = dto.expiresInDays ?? this.config.get('INVITATION_EXPIRY_DAYS',{infer:true});
     const expiresAt = new Date(
       Date.now() + expiresInDays * 24 * 60 * 60 * 1000,
     );
@@ -212,7 +215,7 @@ export class InvitationsService {
       },
       // Returned once at creation time for LINK/EMAIL/PHONE sharing
       inviteToken: rawToken,
-      inviteUrl: `https://artha.app/invite/${rawToken}`,
+      inviteUrl:this.config.get('APP_PUBLIC_URL',{infer:true})?this.config.get('APP_PUBLIC_URL',{infer:true})+'/group/invite/'+rawToken:'artha://invite/'+rawToken,
     };
   }
 
@@ -437,6 +440,8 @@ export class InvitationsService {
           message: 'Invalid or expired invitation link.',
         });
       }
+      const receiver=await tx.user.findUniqueOrThrow({where:{id:userId}});
+      if((inv.normalizedInviteeEmail&&(!receiver.emailVerifiedAt||receiver.normalizedEmail!==inv.normalizedInviteeEmail))||(inv.inviteePhone&&(!receiver.phoneVerifiedAt||!phonesMatch(receiver.phoneNumber,inv.inviteePhone))))throw new ForbiddenException('Invitation is for another account');
       if (inv.inviteeUserId && inv.inviteeUserId !== userId) {
         throw new ForbiddenException({
           errorCode: 'INVITATION_NOT_FOR_USER',
@@ -500,6 +505,7 @@ export class InvitationsService {
       });
     }
 
+    if(await this.socialService.isBlockedEitherWay(inv.inviterId,userId))throw new ForbiddenException('Invitation unavailable');
     const nextUseCount = inv.useCount + 1;
     const nextStatus =
       nextUseCount >= inv.maxUses
@@ -507,7 +513,7 @@ export class InvitationsService {
         : InvitationStatus.PENDING;
 
     await tx.groupInvitation.update({
-      where: { id: inv.id },
+      where: { id: inv.id,status:'PENDING',useCount:inv.useCount },
       data: {
         useCount: nextUseCount,
         status: nextStatus,
@@ -640,7 +646,7 @@ export class InvitationsService {
     const matchedUser =
       await this.guestReconciliation.findMatchingActiveUserForGuest(
         dto.email,
-        dto.phoneNumber,
+        dto.phoneNumber && await this.prisma.user.count({where:{id:userId,phoneVerifiedAt:{not:null}}})?dto.phoneNumber:undefined,
       );
 
     if (matchedUser) {
@@ -720,7 +726,13 @@ export class InvitationsService {
       },
     });
 
-    return { autoLinked: false, guest };
+    return {
+      autoLinked: false,
+      guest: {
+        ...guest,
+        username: `guest_${guest.id.slice(0, 8)}`,
+      },
+    };
   }
 
   async listGroupGuests(userId: string, groupId: string) {
@@ -729,7 +741,12 @@ export class InvitationsService {
       where: { groupId },
       orderBy: { createdAt: 'asc' },
     });
-    return { items: guests };
+    return {
+      items: guests.map((g) => ({
+        ...g,
+        username: `guest_${g.id.slice(0, 8)}`,
+      })),
+    };
   }
 
   async claimGuestIdentity(
@@ -743,7 +760,7 @@ export class InvitationsService {
         id: true,
         normalizedEmail: true,
         emailVerifiedAt: true,
-        phoneNumber: true,
+        phoneNumber: true,phoneVerifiedAt:true,
         deletedAt: true,
       },
     });
@@ -779,6 +796,9 @@ export class InvitationsService {
         if (
           inv &&
           inv.guestIdentityId === guestId &&
+          (!inv.inviteeUserId||inv.inviteeUserId===userId)&&
+          (!inv.normalizedInviteeEmail||(user.emailVerifiedAt&&user.normalizedEmail===inv.normalizedInviteeEmail))&&
+          (!inv.inviteePhone||(user.phoneVerifiedAt&&phonesMatch(inv.inviteePhone,user.phoneNumber)))&&
           inv.status === InvitationStatus.PENDING &&
           inv.expiresAt > new Date() &&
           inv.useCount < inv.maxUses
@@ -808,8 +828,8 @@ export class InvitationsService {
       // Method 3: Normalized phone number match when user has phoneNumber set
       if (
         !authorized &&
-        guest.phoneNumber &&
-        user.phoneNumber &&
+        !guest.normalizedEmail && guest.phoneNumber &&
+        user.phoneVerifiedAt && user.phoneNumber &&
         phonesMatch(guest.phoneNumber, user.phoneNumber)
       ) {
         authorized = true;

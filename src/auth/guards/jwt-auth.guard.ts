@@ -95,7 +95,7 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     if (
-      session.user.deletedAt !== null ||
+      !session.user.isActive || session.user.deletedAt !== null ||
       session.user.status !== UserStatus.ACTIVE
     ) {
       throw new UnauthorizedException({

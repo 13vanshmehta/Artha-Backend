@@ -32,6 +32,7 @@ export class TransformInterceptor<T> implements NestInterceptor<
 
     // Bypass wrapping for health probes and swagger documentation
     if (
+      /^\/(?:group\/invite|invite|pay)\//.test(path) ||
       path === '/health' ||
       path.startsWith('/health/') ||
       path === '/' ||

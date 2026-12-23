@@ -35,7 +35,14 @@ export function configureArthaApp(app: INestApplication): void {
   app.use((req: Request, res: Response, next: NextFunction) =>
     correlationMiddleware.use(req, res, next),
   );
-  app.use(json({ limit: MAX_REQUEST_BODY_SIZE }));
+  app.use(json({
+    limit: MAX_REQUEST_BODY_SIZE,
+    verify(req, _res, bytes) {
+      if (req.url?.split('?')[0] === '/api/v1/webhooks/whatsapp') {
+        (req as Request & { rawBody: Buffer }).rawBody = bytes;
+      }
+    },
+  }));
   app.use(urlencoded({ extended: true, limit: MAX_REQUEST_BODY_SIZE }));
 
   app.use((_req: Request, res: Response, next: NextFunction) => {
@@ -55,6 +62,7 @@ export function configureArthaApp(app: INestApplication): void {
 
   app.setGlobalPrefix('api/v1', {
     exclude: [
+      ...['/invite/:token','/group/invite/:token','/pay/:token'].map(path=>({path,method:RequestMethod.GET})),
       { path: '/', method: RequestMethod.GET },
       { path: '/health', method: RequestMethod.GET },
       { path: '/health/live', method: RequestMethod.GET },

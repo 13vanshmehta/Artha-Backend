@@ -23,6 +23,15 @@ const SENSITIVE_KEYS = new Set([
   'secret',
   'clientsecret',
   'apppassword',
+  'challenge',
+  'challengehash',
+  'invitationtoken',
+  'paymenttoken',
+  'messagebody',
+  'contacts',
+  'phonenumbers',
+  'phonenumber',
+  'senderphonenumber',
 ]);
 
 export function redactMetadata(

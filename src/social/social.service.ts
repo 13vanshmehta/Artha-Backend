@@ -9,7 +9,10 @@ import {
   UserStatus,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { expandPhoneVariants } from '../common/phone/phone.utils';
+import {
+  hashPhoneNumber,
+  normalizePhoneE164,
+} from '../common/phone/phone.utils';
 import {
   DiscoverUsersQueryDto,
   ListConnectionsQueryDto,
@@ -448,11 +451,10 @@ export class SocialService {
         is: { discoverableByEmail: true },
       };
     } else if (query.exactPhone) {
-      const cleanPhone = query.exactPhone.trim();
-      where.phoneNumber = cleanPhone;
-      where.privacyPreference = {
-        is: { discoverableByPhone: true },
-      };
+      const hash=hashPhoneNumber(query.exactPhone);
+      if(!hash || !await this.prisma.user.count({where:{id:viewerId,phoneVerifiedAt:{not:null}}}))return {items:[],nextCursor:null};
+      where.phoneNumberHash = hash;
+      where.phoneVerifiedAt = { not: null };
     } else if (rawQuery && rawQuery.trim().length > 0) {
       const q = rawQuery.trim();
       const normQ = q.replace(/^@+/, '').toLowerCase();
@@ -569,7 +571,7 @@ export class SocialService {
     const excludeIds = [viewerId, ...blockedIds];
 
     const emailSet = new Set<string>();
-    const phoneVariantSet = new Set<string>();
+    const phoneHashSet = new Set<string>();
 
     for (const entry of dto.contacts) {
       for (const em of entry.emails ?? []) {
@@ -577,13 +579,12 @@ export class SocialService {
         if (norm) emailSet.add(norm);
       }
       for (const ph of entry.phones ?? []) {
-        for (const v of expandPhoneVariants(ph)) {
-          phoneVariantSet.add(v);
-        }
+        const h = hashPhoneNumber(ph);
+        if (h) phoneHashSet.add(h);
       }
     }
 
-    if (emailSet.size === 0 && phoneVariantSet.size === 0) {
+    if (emailSet.size === 0 && phoneHashSet.size === 0) {
       return { matches: [] };
     }
 
@@ -597,13 +598,10 @@ export class SocialService {
         ],
       });
     }
-    if (phoneVariantSet.size > 0) {
+    if (phoneHashSet.size > 0 && await this.prisma.user.count({where:{id:viewerId,phoneVerifiedAt:{not:null}}})) {
       orClauses.push({
-        phoneNumber: { in: Array.from(phoneVariantSet) },
-        OR: [
-          { privacyPreference: null },
-          { privacyPreference: { is: { discoverableByPhone: true } } },
-        ],
+        phoneNumberHash: { in: Array.from(phoneHashSet) },
+        phoneVerifiedAt: { not: null },
       });
     }
 
@@ -621,7 +619,7 @@ export class SocialService {
         displayName: true,
         avatarUrl: true,
         normalizedEmail: true,
-        phoneNumber: true,
+        phoneNumberHash: true,phoneVerifiedAt:true,privacyPreference:true,
       },
     });
 
@@ -656,14 +654,10 @@ export class SocialService {
     }
 
     const byEmail = new Map<string, typeof users[number]>();
-    const byPhone = new Map<string, typeof users[number]>();
+    const byPhoneHash = new Map<string, typeof users[number]>();
     for (const u of users) {
       if (u.normalizedEmail) byEmail.set(u.normalizedEmail, u);
-      if (u.phoneNumber) {
-        for (const v of expandPhoneVariants(u.phoneNumber)) {
-          byPhone.set(v, u);
-        }
-      }
+      if (u.phoneNumberHash && u.phoneVerifiedAt) byPhoneHash.set(u.phoneNumberHash, u);
     }
 
     const matches: Array<{
@@ -689,14 +683,12 @@ export class SocialService {
       }
       if (!matchedUser) {
         for (const ph of entry.phones ?? []) {
-          for (const v of expandPhoneVariants(ph)) {
-            const u = byPhone.get(v);
-            if (u) {
-              matchedUser = u;
-              break;
-            }
+          const h = hashPhoneNumber(ph);
+          const u = h ? byPhoneHash.get(h) : undefined;
+          if (u) {
+            matchedUser = u;
+            break;
           }
-          if (matchedUser) break;
         }
       }
 
@@ -725,6 +717,142 @@ export class SocialService {
           },
         });
       }
+    }
+
+    return { matches };
+  }
+
+  /**
+   * POST /contacts/match — index-mapped, privacy-preserving contact discovery.
+   * Requires the caller to have a verified mobile number, never persists
+   * unmatched numbers, and only returns verified, active, discoverable users.
+   */
+  async matchPhoneNumbers(viewerId: string, rawPhoneNumbers: string[]) {
+    const viewer = await this.prisma.user.findUnique({
+      where: { id: viewerId },
+      select: { phoneVerifiedAt: true },
+    });
+    if (!viewer?.phoneVerifiedAt) {
+      return {
+        matches: [],
+        requiresPhoneVerification: true,
+      };
+    }
+
+    const blockedIds = await this.getBlockedIdsSet(viewerId);
+    const excludeIds = [viewerId, ...blockedIds];
+
+    const bounded = rawPhoneNumbers.slice(0, 500);
+    const hashByIndex = new Map<number, string>();
+    const uniqueHashes = new Set<string>();
+
+    bounded.forEach((raw, idx) => {
+      const e164 = normalizePhoneE164(raw);
+      const h = e164 ? hashPhoneNumber(e164) : null;
+      if (h) {
+        hashByIndex.set(idx, h);
+        uniqueHashes.add(h);
+      }
+    });
+
+    if (uniqueHashes.size === 0) {
+      return { matches: [] };
+    }
+
+    const users = await this.prisma.user.findMany({
+      where: {
+        id: { notIn: excludeIds },
+        deletedAt: null,
+        status: UserStatus.ACTIVE,
+        isActive: true,
+        phoneVerifiedAt: { not: null },
+        phoneNumberHash: { in: Array.from(uniqueHashes) },
+      },
+      select: {
+        id: true,
+        displayName: true,
+        username: true,
+        avatarUrl: true,
+        phoneNumberHash: true,
+      },
+    });
+
+    if (users.length === 0) {
+      return { matches: [] };
+    }
+
+    const byHash = new Map<string, (typeof users)[number]>();
+    for (const u of users) {
+      if (u.phoneNumberHash) byHash.set(u.phoneNumberHash, u);
+    }
+
+    const candidateIds = users.map((u) => u.id);
+    const connections = await this.prisma.userConnection.findMany({
+      where: {
+        OR: [
+          { userLowId: viewerId, userHighId: { in: candidateIds } },
+          { userHighId: viewerId, userLowId: { in: candidateIds } },
+        ],
+      },
+      select: {
+        id: true,
+        userLowId: true,
+        userHighId: true,
+        requesterId: true,
+        status: true,
+      },
+    });
+    const connByOther = new Map<
+      string,
+      { id: string; status: ConnectionStatus; requesterId: string }
+    >();
+    for (const c of connections) {
+      const other = c.userLowId === viewerId ? c.userHighId : c.userLowId;
+      connByOther.set(other, c);
+    }
+
+    const matches: Array<{
+      contactIndex: number;
+      userId: string;
+      displayName: string;
+      username: string | null;
+      avatarUrl: string | null;
+      friendshipStatus:
+        | 'NONE'
+        | 'PENDING_SENT'
+        | 'PENDING_RECEIVED'
+        | 'ACCEPTED'
+        | 'BLOCKED';
+      requestId: string | null;
+    }> = [];
+
+    for (const [contactIndex, h] of hashByIndex.entries()) {
+      const matched = byHash.get(h);
+      if (!matched) continue;
+      const conn = connByOther.get(matched.id);
+      let friendshipStatus:
+        | 'NONE'
+        | 'PENDING_SENT'
+        | 'PENDING_RECEIVED'
+        | 'ACCEPTED'
+        | 'BLOCKED' = 'NONE';
+      if (conn) {
+        if (conn.status === ConnectionStatus.ACCEPTED) {
+          friendshipStatus = 'ACCEPTED';
+        } else if (conn.status === ConnectionStatus.PENDING) {
+          friendshipStatus =
+            conn.requesterId === viewerId ? 'PENDING_SENT' : 'PENDING_RECEIVED';
+        }
+      }
+      matches.push({
+        contactIndex,
+        userId: matched.id,
+        displayName: matched.displayName,
+        username: matched.username,
+        avatarUrl: matched.avatarUrl,
+        friendshipStatus,
+        requestId: conn?.id ?? null,
+      });
     }
 
     return { matches };
