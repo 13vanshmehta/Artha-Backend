@@ -5,47 +5,51 @@
 export const EMAIL_DESIGN_TOKENS = {
   colors: {
     // Brand Colors
-    primaryNavy: '#102A56',
-    secondaryBlue: '#2878D4',
-    lightBlueSurface: '#EAF4FF',
-    accentBlue: '#0066CC',
+    primaryNavy: '#000000',
+    secondaryBlue: '#111827',
+    lightBlueSurface: '#FFFFFF',
+    accentBlue: '#111827',
+    accentStrip: '#FFFFFF',
+    warmSurface: '#FFFFFF',
+    warmBorder: '#E5E7EB',
+    footerBg: '#FFFFFF',
 
     // Surfaces & Neutrals
-    emailBackground: '#F4F7FB',
+    emailBackground: '#FFFFFF',
     cardBackground: '#FFFFFF',
-    border: '#E5EAF2',
-    divider: '#EDF2F7',
+    border: '#E5E7EB',
+    divider: '#E5E7EB',
 
     // Typography
-    textPrimary: '#172033',
-    textSecondary: '#667085',
-    textMuted: '#94A3B8',
+    textPrimary: '#111111',
+    textSecondary: '#4B5563',
+    textMuted: '#6B7280',
     textInverse: '#FFFFFF',
 
     // Semantic States
-    success: '#059669',
-    successSurface: '#ECFDF5',
-    successBorder: '#A7F3D0',
-    warning: '#D97706',
-    warningSurface: '#FFFBEB',
-    warningBorder: '#FDE68A',
-    danger: '#DC2626',
-    dangerSurface: '#FEF2F2',
-    dangerBorder: '#FECACA',
-    infoSurface: '#F0F7FF',
-    infoBorder: '#BAE6FD',
+    success: '#047857',
+    successSurface: '#F9FAFB',
+    successBorder: '#E5E7EB',
+    warning: '#92400E',
+    warningSurface: '#F9FAFB',
+    warningBorder: '#E5E7EB',
+    danger: '#991B1B',
+    dangerSurface: '#F9FAFB',
+    dangerBorder: '#E5E7EB',
+    infoSurface: '#F9FAFB',
+    infoBorder: '#E5E7EB',
   },
   typography: {
     fontFamily:
-      "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
+      "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
     codeFontFamily:
       "'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, Courier, monospace",
   },
   dimensions: {
-    containerMaxWidth: '580px',
-    borderRadiusCard: '10px',
-    borderRadiusButton: '6px',
-    borderRadiusBadge: '6px',
+    containerMaxWidth: '520px',
+    borderRadiusCard: '0px',
+    borderRadiusButton: '2px',
+    borderRadiusBadge: '4px',
   },
   branding: {
     appName: 'Artha',

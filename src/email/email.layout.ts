@@ -132,57 +132,48 @@ export function renderEmailLayout(options: EmailLayoutOptions): string {
     ${escapeHtml(preheader)}
   </div>
 
-  <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" class="bg-page" style="background-color:${tokens.colors.emailBackground};">
+  <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" class="bg-page" style="background-color:#FFFFFF;">
     <tr>
-      <td align="center" style="padding: 32px 16px;">
-        <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" class="email-container" style="max-width:${tokens.dimensions.containerMaxWidth};margin:0 auto;">
-          <!-- Header with Logo & Brand -->
+      <td align="center" style="padding: 48px 20px 36px 20px;">
+        <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" class="email-container" style="max-width:${tokens.dimensions.containerMaxWidth};margin:0 auto;background-color:#FFFFFF;">
+          <!-- Centered Minimal Logo -->
           <tr>
-            <td align="center" style="padding-bottom: 24px;">
-              <table role="presentation" border="0" cellpadding="0" cellspacing="0">
-                <tr>
-                  <td align="center" style="vertical-align:middle;">
-                    ${
-                      logoUrl
-                        ? `<img src="${escapeHtml(logoUrl)}" alt="${appName}" width="34" height="34" style="display:block;border-radius:8px;margin-bottom:8px;" />`
-                        : ''
-                    }
-                    <div class="text-navy" style="font-size: 20px; font-weight: 700; color: ${tokens.colors.primaryNavy}; letter-spacing: -0.3px;">
-                      ${appName}
-                    </div>
-                    <div class="text-secondary" style="font-size: 11px; font-weight: 500; color: ${tokens.colors.textSecondary}; letter-spacing: 0.8px; text-transform: uppercase; margin-top: 2px;">
-                      ${tagline}
-                    </div>
-                  </td>
-                </tr>
-              </table>
+            <td align="center" style="padding-bottom: 28px;">
+              ${
+                logoUrl
+                  ? `<img src="${escapeHtml(logoUrl)}" alt="${appName}" width="44" height="44" style="display:block;border-radius:10px;margin:0 auto;" />`
+                  : `<span style="font-size:20px;font-weight:700;color:#111111;letter-spacing:-0.4px;">${appName}</span>`
+              }
             </td>
           </tr>
 
-          <!-- Main Content Card -->
+          <!-- Centered Clean Content -->
           <tr>
-            <td class="bg-card" style="background-color:${tokens.colors.cardBackground};border-radius:${tokens.dimensions.borderRadiusCard};border:1px solid ${tokens.colors.border};box-shadow: 0 1px 3px rgba(16,42,86,0.04);overflow:hidden;">
-              <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
-                <tr>
-                  <td class="card-body text-primary" style="padding: 36px 32px; color:${tokens.colors.textPrimary};font-size:15px;line-height:1.6;">
-                    ${contentHtml}
-                  </td>
-                </tr>
-              </table>
+            <td align="center" class="card-body text-primary" style="padding: 0 8px 36px 8px;color:${tokens.colors.textPrimary};font-size:15px;line-height:1.65;text-align:center;">
+              ${contentHtml}
             </td>
           </tr>
 
-          <!-- Footer -->
+          <!-- Subtle Divider + Quiet Sign-Off -->
           <tr>
-            <td align="center" class="text-secondary" style="padding-top: 24px; padding-bottom: 12px; font-size: 12px; line-height: 1.6; color: ${tokens.colors.textSecondary};">
-              <p style="margin: 0 0 6px 0;">
-                This is a secure transactional message from <strong>${appName}</strong>.
+            <td align="center" style="padding: 28px 8px 18px 8px;border-top:1px solid #F3F4F6;">
+              <p style="margin:0 0 4px 0;font-size:20px;font-weight:500;color:#111111;letter-spacing:-0.3px;">
+                Thank you for using ${appName}
               </p>
-              <p style="margin: 0 0 8px 0;">
-                Need assistance? Reach our team at <a href="mailto:${supportEmail}" style="color:${tokens.colors.secondaryBlue};text-decoration:none;font-weight:500;">${supportEmail}</a>.
+              <p style="margin:0;font-size:13.5px;color:#4B5563;">
+                ${tagline}
               </p>
-              <p class="text-muted" style="margin: 0; color: ${tokens.colors.textMuted}; font-size: 11px;">
-                &copy; ${currentYear} ${appName}. Know. Spend. Grow. All rights reserved.
+            </td>
+          </tr>
+
+          <!-- Minimal Footer Links -->
+          <tr>
+            <td align="center" style="padding-top: 20px;font-size:11.5px;line-height:1.8;color:#6B7280;">
+              <p style="margin:0;">
+                <a href="mailto:${supportEmail}" style="color:#6B7280;text-decoration:underline;">${supportEmail}</a>
+              </p>
+              <p style="margin:2px 0 0 0;color:#9CA3AF;font-size:11px;">
+                &copy; ${currentYear} ${appName}. This is an automated security message.
               </p>
             </td>
           </tr>

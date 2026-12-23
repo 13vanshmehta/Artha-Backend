@@ -8,27 +8,27 @@ const tokens = EMAIL_DESIGN_TOKENS;
  */
 export function renderEmailHeading(title: string, subtitle?: string): string {
   return `
-    <h1 class="text-navy" style="margin: 0 0 ${subtitle ? '8px' : '20px'} 0; font-size: 22px; font-weight: 700; color: ${tokens.colors.primaryNavy}; line-height: 1.3; letter-spacing: -0.2px;">
+    <h1 class="text-navy" style="margin: 0 0 ${subtitle ? '10px' : '22px'} 0; font-size: 30px; font-weight: 500; color: #111111; line-height: 1.2; letter-spacing: -0.6px; text-align: center;">
       ${escapeHtml(title)}
     </h1>
     ${
       subtitle
-        ? `<p class="text-secondary" style="margin: 0 0 24px 0; font-size: 14px; color: ${tokens.colors.textSecondary}; line-height: 1.5;">${escapeHtml(subtitle)}</p>`
+        ? `<p class="text-secondary" style="margin: 0 0 24px 0; font-size: 14.5px; color: #4B5563; line-height: 1.55; text-align: center;">${escapeHtml(subtitle)}</p>`
         : ''
     }
   `;
 }
 
 /**
- * Clean, prominent CTA button.
+ * Clean sharp rectangular black button (Arc-inspired minimal CTA).
  */
 export function renderCtaButton(label: string, url: string): string {
   return `
-    <table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 28px 0;">
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" align="center" style="margin: 28px auto;">
       <tr>
-        <td align="center" class="bg-navy" style="border-radius: ${tokens.dimensions.borderRadiusButton}; background-color: ${tokens.colors.primaryNavy};">
-          <a href="${escapeHtml(url)}" target="_blank" class="text-inverse" style="display: inline-block; padding: 13px 28px; font-size: 14px; font-weight: 600; color: ${tokens.colors.textInverse}; text-decoration: none; border-radius: ${tokens.dimensions.borderRadiusButton}; line-height: 1.2;">
-            ${escapeHtml(label)} &rarr;
+        <td align="center" class="bg-navy" style="border-radius: 2px; background-color: #000000;">
+          <a href="${escapeHtml(url)}" target="_blank" class="text-inverse" style="display: inline-block; padding: 14px 32px; font-size: 14px; font-weight: 500; color: #FFFFFF; text-decoration: none; border-radius: 2px; line-height: 1.2; letter-spacing: 0.1px;">
+            ${escapeHtml(label)} &nbsp;&rsaquo;
           </a>
         </td>
       </tr>
@@ -37,19 +37,19 @@ export function renderCtaButton(label: string, url: string): string {
 }
 
 /**
- * Clean, minimalist OTP verification box.
+ * Minimal crisp verification code box.
  */
 export function renderOtpBox(code: string, expiryNote?: string): string {
   return `
     <div style="margin: 28px 0; text-align: center;">
-      <div class="bg-otp" style="display: inline-block; background-color: ${tokens.colors.lightBlueSurface}; border: 1px solid ${tokens.colors.infoBorder}; border-radius: 8px; padding: 18px 36px; max-width: 100%; box-sizing: border-box;">
-        <span class="text-navy" style="font-family: ${tokens.typography.codeFontFamily}; font-size: 32px; font-weight: 700; letter-spacing: 6px; color: ${tokens.colors.primaryNavy}; display: inline-block;">
+      <div class="bg-otp" style="display: inline-block; background-color: #FFFFFF; border: 1px solid #111111; border-radius: 4px; padding: 16px 32px; max-width: 100%; box-sizing: border-box;">
+        <span class="text-navy" style="font-family: ${tokens.typography.codeFontFamily}; font-size: 30px; font-weight: 600; letter-spacing: 8px; color: #111111; display: inline-block;">
           ${escapeHtml(code)}
         </span>
       </div>
       ${
         expiryNote
-          ? `<p class="text-secondary" style="margin: 10px 0 0 0; font-size: 13px; color: ${tokens.colors.textSecondary};">${escapeHtml(expiryNote)}</p>`
+          ? `<p class="text-secondary" style="margin: 10px 0 0 0; font-size: 13px; color: #6B7280; text-align: center;">${escapeHtml(expiryNote)}</p>`
           : ''
       }
     </div>
@@ -126,7 +126,7 @@ export function renderDetailsTable(
     .join('');
 
   return `
-    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" class="details-table bg-surface" style="background-color: #FBFDFF; border: 1px solid ${tokens.colors.border}; border-radius: 8px; margin: 20px 0;">
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" class="details-table bg-surface" style="background-color: #FFFFFF; border-top: 1px solid #E5E7EB; border-bottom: 1px solid #E5E7EB; margin: 24px 0; text-align: left;">
       ${renderedRows}
     </table>
   `;

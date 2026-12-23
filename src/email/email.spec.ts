@@ -43,10 +43,10 @@ describe('Artha Transactional Email System (Unit)', () => {
   });
 
   describe('1. Brand Identity & Design Tokens', () => {
-    it('defines the core Artha navy and light blue palette', () => {
-      expect(EMAIL_DESIGN_TOKENS.colors.primaryNavy).toBe('#102A56');
-      expect(EMAIL_DESIGN_TOKENS.colors.secondaryBlue).toBe('#2878D4');
-      expect(EMAIL_DESIGN_TOKENS.colors.lightBlueSurface).toBe('#EAF4FF');
+    it('defines the core Artha minimal monochrome email palette', () => {
+      expect(EMAIL_DESIGN_TOKENS.colors.primaryNavy).toBe('#000000');
+      expect(EMAIL_DESIGN_TOKENS.colors.secondaryBlue).toBe('#111827');
+      expect(EMAIL_DESIGN_TOKENS.colors.lightBlueSurface).toBe('#FFFFFF');
       expect(EMAIL_DESIGN_TOKENS.branding.appName).toBe('Artha');
       expect(EMAIL_DESIGN_TOKENS.branding.tagline).toBe('Know. Spend. Grow.');
     });

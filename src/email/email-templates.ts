@@ -35,29 +35,72 @@ export function renderWelcomeTemplate(
   const subject = "Welcome to Artha — let's get started!";
   const preheader =
     'Start understanding, tracking, and growing your finances today.';
-  const exploreUrl = data.exploreUrl || config.appUrl;
+  const exploreUrl = data.exploreUrl || '';
 
   const contentHtml = `
     ${renderEmailHeading(
       `Welcome, ${data.displayName}!`,
-      'Your journey to financial clarity starts here.',
+      'Your personal finance space is ready.',
     )}
-    <p style="margin: 0 0 16px 0;">
-      Thank you for creating an account with <strong>${escapeHtml(config.appName)}</strong>. We designed Artha to help you track spending effortlessly, understand where your money goes, and make confident financial decisions.
+    <p style="margin: 0 auto 22px auto; max-width: 440px; color: #374151; font-size: 14.5px; line-height: 1.62;">
+      You're all set with <strong>${escapeHtml(config.appName)}</strong>. Track daily spending, split bills effortlessly with friends, and stay in control of every rupee — all in one calm, private app.
     </p>
-    <p style="margin: 0 0 16px 0;">
-      Here is what you can do right away:
-    </p>
-    <ul style="margin: 0 0 20px 0; padding-left: 20px; line-height: 1.6; color: #475569;">
-      <li style="margin-bottom: 8px;"><strong>Track Expenses:</strong> Categorize daily spending with clean visual analytics.</li>
-      <li style="margin-bottom: 8px;"><strong>Collaborate Seamlessly:</strong> Split expenses with friends, family, or housemates without spreadsheet headaches.</li>
-      <li style="margin-bottom: 8px;"><strong>Protect Your Data:</strong> Enjoy secure sessions, optional device biometric lock, and end-to-end privacy.</li>
-    </ul>
 
-    ${renderCtaButton('Explore Artha', exploreUrl)}
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="max-width: 440px; margin: 22px auto; text-align: left; border-top: 1px solid #E5E7EB; border-bottom: 1px solid #E5E7EB;">
+      <tr>
+        <td style="padding: 14px 4px 10px 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.9px; text-transform: uppercase; color: #6B7280;">
+          What Artha gives you
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 6px 4px; font-size: 13.5px; line-height: 1.5; color: #111111;">
+          <strong>Daily Tracking:</strong> Record expenses, income, and transfers with clean insights.
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 6px 4px; font-size: 13.5px; line-height: 1.5; color: #111111;">
+          <strong>Group Splits &amp; Smart Settle:</strong> Split bills, invite friends, and request money via notification or WhatsApp.
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 6px 4px; font-size: 13.5px; line-height: 1.5; color: #111111;">
+          <strong>Monthly Goals:</strong> Set a spending limit and watch your progress live on the Home card.
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 6px 4px 14px 4px; font-size: 13.5px; line-height: 1.5; color: #111111;">
+          <strong>Private &amp; Secure:</strong> Verified mobile login, active session control, and optional biometric lock.
+        </td>
+      </tr>
+    </table>
+
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="max-width: 440px; margin: 20px auto; text-align: left;">
+      <tr>
+        <td style="padding: 0 4px 8px 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.9px; text-transform: uppercase; color: #6B7280;">
+          Quick first steps
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 4px 4px; font-size: 13.5px; line-height: 1.5; color: #374151;">
+          1. Add your <strong>UPI ID</strong> in Account &rarr; Edit Profile so friends can pay you in one tap.
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 4px 4px; font-size: 13.5px; line-height: 1.5; color: #374151;">
+          2. Create your first <strong>Group</strong> or add a bank/wallet account.
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 4px 4px; font-size: 13.5px; line-height: 1.5; color: #374151;">
+          3. Turn on <strong>App Lock</strong> under Account &rarr; Security for extra privacy.
+        </td>
+      </tr>
+    </table>
+
+    ${exploreUrl ? renderCtaButton('Explore Artha', exploreUrl) : ''}
 
     ${renderInfoPanel(
-      'Tip: You can enable Biometric or PIN unlock in Account Settings to keep Artha private on this device.',
+      'Open the Artha app on your phone anytime to start tracking. Your data stays private to your account.',
       'info',
     )}
   `;
@@ -65,15 +108,20 @@ export function renderWelcomeTemplate(
   const text = [
     `Welcome to Artha, ${data.displayName}!`,
     '',
-    'Your journey to financial clarity starts here. We designed Artha to help you track spending effortlessly, understand where your money goes, and make confident financial decisions.',
+    'Your personal finance space is ready.',
     '',
-    'Key features:',
-    '- Track Expenses: Categorize daily spending with clean visual analytics.',
-    '- Collaborate Seamlessly: Split group expenses with friends and housemates.',
-    '- Protect Your Data: Secure sessions with optional biometric app lock.',
+    'What Artha gives you:',
+    '- Daily Tracking: Record expenses, income, and transfers with clean insights.',
+    '- Group Splits & Smart Settle: Split bills, invite friends, and request money via notification or WhatsApp.',
+    '- Monthly Goals: Set a spending limit and watch your progress live on the Home card.',
+    '- Private & Secure: Verified mobile login, active session control, and optional biometric lock.',
     '',
-    `Open Artha: ${exploreUrl}`,
+    'Quick first steps:',
+    '1. Add your UPI ID in Account -> Edit Profile so friends can pay you in one tap.',
+    '2. Create your first Group or add a bank/wallet account.',
+    '3. Turn on App Lock under Account -> Security for extra privacy.',
     '',
+    ...(exploreUrl ? [`Open Artha: ${exploreUrl}`, ''] : ['Open the Artha app on your device to get started.', '']),
     `Need help? Contact our support team at ${config.supportEmail}.`,
   ].join('\n');
 
@@ -145,7 +193,7 @@ export function renderVerificationConfirmedTemplate(
 ): RenderedEmail {
   const subject = 'Your Artha email is verified';
   const preheader = 'Your email address has been verified. Welcome to Artha!';
-  const appUrl = data.appUrl || config.appUrl;
+  const appUrl = data.appUrl || '';
 
   const contentHtml = `
     ${renderEmailHeading(
@@ -159,7 +207,7 @@ export function renderVerificationConfirmedTemplate(
       Your email address <strong>${escapeHtml(data.email)}</strong> has been verified. Your Artha account is fully active and ready to use.
     </p>
 
-    ${renderCtaButton('Open Artha', appUrl)}
+    ${appUrl ? renderCtaButton('Open Artha', appUrl) : ''}
 
     ${renderInfoPanel(
       'Your account is secured with rotating session tokens. You can also configure Biometric or PIN unlock in Account Settings.',
@@ -173,8 +221,7 @@ export function renderVerificationConfirmedTemplate(
     `Your email address (${data.email}) has been successfully verified.`,
     'Your Artha account is fully active.',
     '',
-    `Open Artha: ${appUrl}`,
-    '',
+    ...(appUrl ? [`Open Artha: ${appUrl}`, ''] : ['Open the Artha app on your device to continue.', '']),
     'Thank you for choosing Artha.',
   ].join('\n');
 
@@ -423,7 +470,7 @@ export function renderGroupInvitationTemplate(
 ): RenderedEmail {
   const subject = "You've been invited to an Artha expense group";
   const preheader = `${data.inviterName} invited you to join "${data.groupName}" on Artha.`;
-  const inviteUrl = data.inviteUrl || config.appUrl;
+  const inviteUrl = data.inviteUrl || '';
 
   const rows = [
     { label: 'Group Name', value: data.groupName, isBold: true },
@@ -448,7 +495,7 @@ export function renderGroupInvitationTemplate(
 
     ${renderDetailsTable(rows)}
 
-    ${renderCtaButton('View Invitation', inviteUrl)}
+    ${inviteUrl ? renderCtaButton('View Invitation', inviteUrl) : ''}
 
     <p style="font-size: 13px; color: #64748B; margin: 16px 0 0 0;">
       If you already have the Artha app installed on iOS or Android, opening this link will launch the app directly.
@@ -485,7 +532,7 @@ export function renderExpenseAddedTemplate(
   const formattedAmount = formatEmailCurrency(data.amount, data.currency);
   const subject = 'A new expense was added to your Artha group';
   const preheader = `${data.addedByName} added ${data.merchant} (${formattedAmount}) in ${data.groupName}.`;
-  const viewUrl = data.viewUrl || config.appUrl;
+  const viewUrl = data.viewUrl || '';
 
   const rows = [
     { label: 'Group', value: data.groupName },
@@ -516,7 +563,7 @@ export function renderExpenseAddedTemplate(
 
     ${renderDetailsTable(rows)}
 
-    ${renderCtaButton('View Expense', viewUrl)}
+    ${viewUrl ? renderCtaButton('View Expense', viewUrl) : ''}
   `;
 
   const text = [
@@ -553,7 +600,7 @@ export function renderSettlementRecordedTemplate(
   const formattedAmount = formatEmailCurrency(data.amount, data.currency);
   const subject = 'Your Artha expense settlement is updated';
   const preheader = `A settlement of ${formattedAmount} has been recorded in Artha.`;
-  const viewUrl = data.viewUrl || config.appUrl;
+  const viewUrl = data.viewUrl || '';
 
   const rows = [
     { label: 'Amount', value: formattedAmount, isBold: true },
@@ -577,7 +624,7 @@ export function renderSettlementRecordedTemplate(
 
     ${renderDetailsTable(rows)}
 
-    ${renderCtaButton('View Settlement', viewUrl)}
+    ${viewUrl ? renderCtaButton('View Settlement', viewUrl) : ''}
 
     ${renderInfoPanel(
       'Note: This is an internal expense tracking record recorded within Artha. It does not represent an automated bank transfer.',
@@ -620,7 +667,7 @@ export function renderExpenseReminderTemplate(
   );
   const subject = 'A reminder about your shared expenses';
   const preheader = `You have an outstanding balance in ${data.groupName}.`;
-  const viewUrl = data.viewUrl || config.appUrl;
+  const viewUrl = data.viewUrl || '';
 
   const rows = [
     { label: 'Group', value: data.groupName, isBold: true },
@@ -641,7 +688,7 @@ export function renderExpenseReminderTemplate(
 
     ${renderDetailsTable(rows)}
 
-    ${renderCtaButton('Review Group Expenses', viewUrl)}
+    ${viewUrl ? renderCtaButton('Review Group Expenses', viewUrl) : ''}
 
     <p style="font-size: 13px; color: #64748B; margin: 16px 0 0 0;">
       You can review transaction breakdowns and settle balances directly in Artha.
