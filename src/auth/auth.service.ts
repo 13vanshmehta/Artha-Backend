@@ -2962,7 +2962,7 @@ export class AuthService {
           username: null,
           normalizedUsername: null,
           bio: null,
-          phoneNumber: null,phoneNumberHash:null,phoneVerifiedAt:null,phoneVerificationMethod:null,
+          phoneNumber: null,phoneNumberHash:null,phoneVerifiedAt:null,phoneVerificationMethod:null,telegramSubjectHash:null,
           upiId: null,
           email: anonymizedEmail,
           normalizedEmail: anonymizedEmail,

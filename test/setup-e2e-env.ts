@@ -9,13 +9,15 @@
  */
 process.env.NODE_ENV = 'test';
 process.env.DATA_ENCRYPTION_KEY ||= 'ab'.repeat(32);
-process.env.WHATSAPP_BUSINESS_NUMBER = '919876543219';
-process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
-process.env.WHATSAPP_APP_SECRET = 'a'.repeat(32);
-process.env.WHATSAPP_VERIFY_TOKEN = 'test-only-verification-token-12345';
-process.env.APP_PUBLIC_URL='https://artha.example';
+process.env.CLIENT_GATE_KEY = '';
+process.env.TELEGRAM_CLIENT_ID = '123456';
+process.env.TELEGRAM_CLIENT_SECRET = 'test-only-secret';
+process.env.TELEGRAM_PHONE_VERIFICATION_ENABLED = 'true';
+process.env.TELEGRAM_REDIRECT_URI =
+  'https://artha.example/auth/telegram/callback';
+process.env.APP_PUBLIC_URL = 'https://artha.example';
 process.env.EMAIL_PROVIDER = 'local-outbox';
-process.env.UPSTASH_REDIS_REST_URL='';
-process.env.UPSTASH_REDIS_REST_TOKEN='';
+process.env.UPSTASH_REDIS_REST_URL = '';
+process.env.UPSTASH_REDIS_REST_TOKEN = '';
 process.env.GOOGLE_OAUTH_CLIENT_IDS = 'test-google-client-id';
 process.env.APPLE_CLIENT_IDS = 'com.artha.app';

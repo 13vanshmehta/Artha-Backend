@@ -1,4 +1,3 @@
-import {normalizePhoneE164} from '../common/phone/phone.utils';
 export interface ValidatedEnvConfig {
   NODE_ENV: 'development' | 'test' | 'production';
   PORT: number;
@@ -39,12 +38,11 @@ export interface ValidatedEnvConfig {
   UPSTASH_REDIS_REST_URL: string;
   UPSTASH_REDIS_REST_TOKEN: string;
   DATA_ENCRYPTION_KEY: string;
-  WHATSAPP_BUSINESS_NUMBER: string;
-  WHATSAPP_PHONE_NUMBER_ID: string;
-  WHATSAPP_APP_SECRET: string;
-  WHATSAPP_VERIFY_TOKEN: string;
+  TELEGRAM_CLIENT_ID: string;
+  TELEGRAM_CLIENT_SECRET: string;
+  TELEGRAM_REDIRECT_URI: string;
+  TELEGRAM_PHONE_VERIFICATION_ENABLED: boolean;
   PHONE_VERIFICATION_TTL_SECONDS: number;
-  PHONE_VERIFICATION_RESEND_SECONDS: number;
   PHONE_VERIFICATION_MAX_PER_HOUR: number;
   INVITATION_EXPIRY_DAYS: number;
   PAYMENT_REQUEST_EXPIRY_DAYS: number;
@@ -75,37 +73,29 @@ export function validateEnvironment(
         : 'development';
 
   const isProd = NODE_ENV === 'production';
-  for(const key of ['APP_PUBLIC_URL','ANDROID_INSTALL_URL','IOS_INSTALL_URL']){
-    const value=readString(rawEnv[key],'');
-    if(value){
-      const url=new URL(value);
-      const localDeviceTest = nodeEnvRaw === 'development' &&
-        key === 'APP_PUBLIC_URL' && url.origin === 'http://localhost:3000';
-      if ((!localDeviceTest && url.protocol !== 'https:') || url.username || url.password ||
-          (key === 'APP_PUBLIC_URL' && (url.pathname !== '/' || url.search || url.hash))) {
+  for (const key of [
+    'APP_PUBLIC_URL',
+    'ANDROID_INSTALL_URL',
+    'IOS_INSTALL_URL',
+  ]) {
+    const value = readString(rawEnv[key], '');
+    if (value) {
+      const url = new URL(value);
+      const localDeviceTest =
+        nodeEnvRaw === 'development' &&
+        key === 'APP_PUBLIC_URL' &&
+        url.origin === 'http://localhost:3000';
+      if (
+        (!localDeviceTest && url.protocol !== 'https:') ||
+        url.username ||
+        url.password ||
+        (key === 'APP_PUBLIC_URL' &&
+          (url.pathname !== '/' || url.search || url.hash))
+      ) {
         throw new Error(key + ' must be a secure HTTPS URL');
       }
     }
   }
-  const businessNumber = readString(rawEnv.WHATSAPP_BUSINESS_NUMBER, '').replace(/^\+/, '');
-  const phoneId = readString(rawEnv.WHATSAPP_PHONE_NUMBER_ID, '');
-  const appSecret = readString(rawEnv.WHATSAPP_APP_SECRET, '');
-  const verifyToken = readString(rawEnv.WHATSAPP_VERIFY_TOKEN, '');
-  const isTestBusinessNumber =
-    NODE_ENV !== 'production' && /^[1-9]\d{7,14}$/.test(businessNumber);
-  if (
-    businessNumber &&
-    !isTestBusinessNumber &&
-    normalizePhoneE164('+' + businessNumber) !== '+' + businessNumber
-  )
-    throw new Error('Invalid WHATSAPP_BUSINESS_NUMBER');
-  if (phoneId && !/^\d+$/.test(phoneId)) throw new Error('Invalid WHATSAPP_PHONE_NUMBER_ID');
-  if (appSecret && (!/^[a-f0-9]{32}$/i.test(appSecret) || appSecret === verifyToken))
-    throw new Error('Invalid WhatsApp app secret or reused verify token');
-  if (verifyToken && verifyToken.length < 24) throw new Error('Use a random WhatsApp verify token of at least 24 characters');
-  if (appSecret && !/^[0-9a-f]{64}$/i.test(readString(rawEnv.DATA_ENCRYPTION_KEY, '')))
-    throw new Error('WhatsApp verification requires DATA_ENCRYPTION_KEY');
-
   // In test mode never fall back to DATABASE_URL: the e2e suite wipes every table,
   // and DATABASE_URL is the developer's (or production's) real database.
   const databaseUrl =
@@ -350,19 +340,18 @@ export function validateEnvironment(
     UPSTASH_REDIS_REST_URL: readString(rawEnv.UPSTASH_REDIS_REST_URL, ''),
     UPSTASH_REDIS_REST_TOKEN: readString(rawEnv.UPSTASH_REDIS_REST_TOKEN, ''),
     DATA_ENCRYPTION_KEY: readString(rawEnv.DATA_ENCRYPTION_KEY, ''),
-    WHATSAPP_BUSINESS_NUMBER: businessNumber,
-    WHATSAPP_PHONE_NUMBER_ID: phoneId,
-    WHATSAPP_APP_SECRET: appSecret,
-    WHATSAPP_VERIFY_TOKEN: verifyToken,
-    PHONE_VERIFICATION_TTL_SECONDS: parsePositiveInt(
-      rawEnv.PHONE_VERIFICATION_TTL_SECONDS,
-      180,
-      'PHONE_VERIFICATION_TTL_SECONDS',
-    ),
-    PHONE_VERIFICATION_RESEND_SECONDS: parsePositiveInt(
-      rawEnv.PHONE_VERIFICATION_RESEND_SECONDS,
-      60,
-      'PHONE_VERIFICATION_RESEND_SECONDS',
+    TELEGRAM_CLIENT_ID: readString(rawEnv.TELEGRAM_CLIENT_ID),
+    TELEGRAM_CLIENT_SECRET: readString(rawEnv.TELEGRAM_CLIENT_SECRET),
+    TELEGRAM_REDIRECT_URI: readString(rawEnv.TELEGRAM_REDIRECT_URI),
+    TELEGRAM_PHONE_VERIFICATION_ENABLED:
+      readString(rawEnv.TELEGRAM_PHONE_VERIFICATION_ENABLED) === 'true',
+    PHONE_VERIFICATION_TTL_SECONDS: Math.min(
+      600,
+      parsePositiveInt(
+        rawEnv.PHONE_VERIFICATION_TTL_SECONDS,
+        600,
+        'PHONE_VERIFICATION_TTL_SECONDS',
+      ),
     ),
     PHONE_VERIFICATION_MAX_PER_HOUR: parsePositiveInt(
       rawEnv.PHONE_VERIFICATION_MAX_PER_HOUR,
@@ -384,7 +373,7 @@ export function validateEnvironment(
       24,
       'PAYMENT_REMINDER_COOLDOWN_HOURS',
     ),
-    APP_PUBLIC_URL: readString(rawEnv.APP_PUBLIC_URL,'').replace(/\/+$/, ''),
+    APP_PUBLIC_URL: readString(rawEnv.APP_PUBLIC_URL, '').replace(/\/+$/, ''),
     ANDROID_INSTALL_URL: readString(rawEnv.ANDROID_INSTALL_URL, ''),
     IOS_INSTALL_URL: readString(rawEnv.IOS_INSTALL_URL, ''),
   };

@@ -27,7 +27,10 @@ export function normalizePhoneE164(
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  const parsed = parsePhoneNumberFromString(trimmed, {defaultCountry,extract:false});
+  const parsed = parsePhoneNumberFromString(trimmed, {
+    defaultCountry,
+    extract: false,
+  });
   if (!parsed || !parsed.isValid()) {
     return null;
   }
@@ -55,17 +58,6 @@ export function hashPhoneNumber(
   if (!e164) return null;
   return createHmac('sha256', getPhoneHashSecret())
     .update(`artha:phone:v1:${e164}`)
-    .digest('hex');
-}
-
-/**
- * Computes a deterministic keyed HMAC-SHA256 hex digest of a verification
- * challenge code (normalized uppercase/trimmed).
- */
-export function hashChallengeCode(rawChallenge: string): string {
-  const normalized = rawChallenge.trim().toUpperCase();
-  return createHmac('sha256', getPhoneHashSecret())
-    .update(`artha:phone-challenge:v1:${normalized}`)
     .digest('hex');
 }
 

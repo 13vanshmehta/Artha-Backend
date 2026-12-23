@@ -52,6 +52,7 @@ export class GuestReconciliationService {
       if (hash) {
         return this.prisma.user.findFirst({
           where: {
+            privacyPreference: { is: { discoverableByPhone: true } },
             phoneNumberHash: hash,
             phoneVerifiedAt: { not: null },
             deletedAt: null,
@@ -84,7 +85,7 @@ export class GuestReconciliationService {
         id: true,
         normalizedEmail: true,
         emailVerifiedAt: true,
-        phoneNumber: true,phoneVerifiedAt:true,
+        phoneNumber: true, phoneVerifiedAt: true, privacyPreference: true,
         status: true,
         isActive: true,
         deletedAt: true,
@@ -104,7 +105,7 @@ export class GuestReconciliationService {
     if (user.emailVerifiedAt !== null && user.normalizedEmail) {
       orClauses.push({ normalizedEmail: user.normalizedEmail });
     }
-    if (user.phoneVerifiedAt && user.phoneNumber) {
+    if (user.phoneVerifiedAt && user.phoneNumber && user.privacyPreference?.discoverableByPhone) {
       const variants = expandPhoneVariants(user.phoneNumber);
       if (variants.length > 0) {
         orClauses.push({

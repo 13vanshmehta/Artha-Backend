@@ -1,525 +1,417 @@
-import { randomBytes } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
   HttpException,
-  HttpStatus,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
-  PhoneVerificationMethod,
-  PhoneVerificationStatus,
   Prisma,
-  UserStatus,
+  TelegramPhoneSession,
+  TelegramPhoneStatus,
 } from '@prisma/client';
-import { ValidatedEnvConfig } from '../config/env.validation';
-import { SecurityLoggerService } from '../common/logging/security-logger.service';
+import type { AuthenticatedPrincipal } from '../auth/decorators/current-user.decorator';
 import {
-  hashChallengeCode,
   hashPhoneNumber,
   maskPhoneNumber,
   normalizePhoneE164,
 } from '../common/phone/phone.utils';
+import { ValidatedEnvConfig } from '../config/env.validation';
 import { PrismaService } from '../prisma/prisma.service';
-import { GuestReconciliationService } from '../groups/guest-reconciliation.service';
-const CHALLENGE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const CHALLENGE_LENGTH = 24;
+import {
+  digest,
+  TelegramError,
+  TelegramOidcProvider,
+} from './telegram-oidc.provider';
 
-function generateChallengeCode(): string {
-  const bytes = randomBytes(CHALLENGE_LENGTH);
-  let body = '';
-  for (let i = 0; i < CHALLENGE_LENGTH; i += 1) {
-    body += CHALLENGE_ALPHABET[bytes[i] % CHALLENGE_ALPHABET.length];
-  }
-  return `AR-${body}`;
+const live: TelegramPhoneStatus[] = ['PENDING', 'PROCESSING', 'VERIFIED'];
+const owner = (actor: AuthenticatedPrincipal) => ({
+  userId: actor.userId,
+  authSessionId: actor.sessionId,
+});
+const clearEvidence = {
+  pkceVerifier: null,
+  providerSubject: null,
+  verifiedPhone: null,
+};
+const duplicate = () =>
+  new ConflictException({
+    errorCode: 'PHONE_ALREADY_LINKED',
+    message:
+      'This number or Telegram account is already linked to another account.',
+  });
+
+function view(row: TelegramPhoneSession) {
+  return {
+    sessionId: row.id,
+    status: row.status,
+    expiresAt: row.expiresAt.toISOString(),
+    maskedPhoneNumber: maskPhoneNumber(row.requestedPhone),
+    verifiedPhone: row.status === 'VERIFIED' ? row.verifiedPhone : null,
+    failureReason: row.failureReason,
+  };
 }
 
 @Injectable()
 export class PhoneVerificationService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly configService: ConfigService<ValidatedEnvConfig, true>,
-    private readonly securityLogger: SecurityLoggerService,
-    private readonly guestReconciliation: GuestReconciliationService,
+    private readonly config: ConfigService<ValidatedEnvConfig, true>,
+    private readonly telegram: TelegramOidcProvider,
   ) {}
 
-  private get ttlSeconds(): number {
-    return this.configService.get('PHONE_VERIFICATION_TTL_SECONDS', {
-      infer: true,
-    });
-  }
-
-  private get resendSeconds(): number {
-    return this.configService.get('PHONE_VERIFICATION_RESEND_SECONDS', {
-      infer: true,
-    });
-  }
-
-  private get maxPerHour(): number {
-    return this.configService.get('PHONE_VERIFICATION_MAX_PER_HOUR', {
-      infer: true,
-    });
-  }
-
-  get configured(): boolean {
-    return (['WHATSAPP_BUSINESS_NUMBER', 'WHATSAPP_PHONE_NUMBER_ID',
-      'WHATSAPP_APP_SECRET', 'WHATSAPP_VERIFY_TOKEN'] as const).every(key => !!this.configService.get(key));
-  }
-
-  private requireValidPhone(raw: string): { e164: string; hash: string } {
-    const e164 = normalizePhoneE164(raw);
-    const hash = e164 ? hashPhoneNumber(e164) : null;
-    if (!e164 || !hash) {
-      throw new BadRequestException({
-        errorCode: 'INVALID_PHONE_NUMBER',
-        message:
-          'Please enter a valid mobile number including country code (default +91).',
-      });
-    }
-    return { e164, hash };
-  }
-
-  /** Lazily expires stale PENDING requests for a user (serverless-safe, no cron required). */
-  private async expireStaleRequests(userId?: string): Promise<void> {
-    const now = new Date();
-    await this.prisma.phoneVerificationRequest.updateMany({
-      where: {
-        ...(userId ? { userId } : {}),
-        status: PhoneVerificationStatus.PENDING,
-        expiresAt: { lte: now },
-      },
-      data: {
-        status: PhoneVerificationStatus.EXPIRED,
-      },
-    });
-  }
-
-  private async enforceRateLimits(
-    userId: string,
-    phoneNumberHash: string,
+  private async requireRecent(
     tx: Prisma.TransactionClient,
-    ipHash: string,
-  ): Promise<void> {
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
-    const [userRecentCount, phoneRecentCount, latestUserReq] =
-      await Promise.all([
-        tx.phoneVerificationRequest.count({
-          where: { userId, createdAt: { gte: oneHourAgo } },
-        }),
-        tx.phoneVerificationRequest.count({
-          where: { phoneNumberHash, createdAt: { gte: oneHourAgo } },
-        }),
-        tx.phoneVerificationRequest.findFirst({
-          where: { userId },
-          orderBy: { createdAt: 'desc' },
-          select: { resendAvailableAt: true, status: true },
-        }),
-      ]);
-
-    if (
-      (await tx.phoneVerificationRequest.count({
-        where: { ipHash, createdAt: { gte: oneHourAgo } },
-      })) >= 30
-    )
-      throw new HttpException('Too many verification requests', 429);
-    if (userRecentCount >= this.maxPerHour) {
-      throw new HttpException(
-        {
-          errorCode: 'PHONE_VERIFICATION_RATE_LIMITED',
-          message: `You can request up to ${this.maxPerHour} verification codes per hour. Please try again later.`,
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-
-    if (phoneRecentCount >= this.maxPerHour * 2) {
-      throw new HttpException(
-        {
-          errorCode: 'PHONE_NUMBER_RATE_LIMITED',
-          message:
-            'Too many verification requests for this mobile number. Please try again later.',
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-
-    if (
-      latestUserReq &&
-      latestUserReq.resendAvailableAt.getTime() > Date.now()
-    ) {
-      const waitSec = Math.ceil(
-        (latestUserReq.resendAvailableAt.getTime() - Date.now()) / 1000,
-      );
-      throw new HttpException(
-        {
-          errorCode: 'RESEND_COOLDOWN_ACTIVE',
-          message: `Please wait ${waitSec}s before requesting a new verification code.`,
-          resendAvailableAt: latestUserReq.resendAvailableAt.toISOString(),
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-  }
-
-  private async ensurePhoneNotVerifiedByOtherUser(
-    userId: string,
-    phoneNumberHash: string,
-  ): Promise<void> {
-    const existing = await this.prisma.user.findFirst({
+    actor: AuthenticatedPrincipal,
+  ) {
+    const cutoff = new Date(
+      Date.now() -
+        this.config.get('REAUTH_WINDOW_SECONDS', { infer: true }) * 1000,
+    );
+    const recent = await tx.authSession.findFirst({
       where: {
-        phoneNumberHash,
-        phoneVerifiedAt: { not: null },
-        id: { not: userId },
-        deletedAt: null,
+        id: actor.sessionId,
+        userId: actor.userId,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+        lastReauthenticatedAt: { gte: cutoff },
       },
       select: { id: true },
     });
-
-    if (existing) {
-      throw new ConflictException({
-        errorCode: 'PHONE_ALREADY_VERIFIED',
-        message:
-          'This mobile number is already linked to another Artha account.',
+    if (!recent)
+      throw new ForbiddenException({
+        errorCode: 'REAUTHENTICATION_REQUIRED',
+        message: 'Sign in again before changing or removing your number.',
       });
-    }
   }
 
-  async getStatus(userId: string) {
-    await this.expireStaleRequests(userId);
+  private async expire(userId: string) {
+    await this.prisma.telegramPhoneSession.updateMany({
+      where: { userId, status: { in: live }, expiresAt: { lte: new Date() } },
+      data: { status: 'EXPIRED', ...clearEvidence },
+    });
+  }
 
-    const [user, privacy, latestRequest] = await Promise.all([
-      this.prisma.user.findUnique({
-        where: { id: userId },
+  async profile(actor: AuthenticatedPrincipal) {
+    await this.expire(actor.userId);
+    const [user, session] = await Promise.all([
+      this.prisma.user.findUniqueOrThrow({
+        where: { id: actor.userId },
         select: {
-          id: true,
           phoneNumber: true,
           phoneVerifiedAt: true,
-          phoneVerificationMethod: true,
+          privacyPreference: { select: { discoverableByPhone: true } },
         },
       }),
-      this.prisma.userPrivacyPreference.findUnique({
-        where: { userId },
-        select: { discoverableByPhone: true },
-      }),
-      this.prisma.phoneVerificationRequest.findFirst({
-        where: { userId },
+      this.prisma.telegramPhoneSession.findFirst({
+        where: owner(actor),
         orderBy: { createdAt: 'desc' },
-        select: {
-          id: true,
-          phoneNumber: true,
-          status: true,
-          expiresAt: true,
-          resendAvailableAt: true,
-          approvedAt: true,
-          rejectedAt: true,
-          rejectionReason: true,
-          createdAt: true,
-        },
       }),
     ]);
-
-    if (!user) {
-      throw new NotFoundException({
-        errorCode: 'USER_NOT_FOUND',
-        message: 'User not found.',
-      });
-    }
-
-
     return {
-      isVerified: Boolean(user.phoneVerifiedAt),
-      phoneNumber: user.phoneVerifiedAt ? user.phoneNumber : null,
-      maskedPhoneNumber: user.phoneVerifiedAt
-        ? maskPhoneNumber(user.phoneNumber)
-        : null,
-      phoneVerifiedAt: user.phoneVerifiedAt?.toISOString() ?? null,
-      verificationMethod: user.phoneVerificationMethod ?? null,
-      discoverableByPhone: true,
-      deliveryConfigured: this.configured,
-      activeRequest:
-        latestRequest &&
-        latestRequest.status === PhoneVerificationStatus.PENDING
-          ? {
-              requestId: latestRequest.id,
-              maskedPhoneNumber: maskPhoneNumber(latestRequest.phoneNumber),
-              status: latestRequest.status,
-              expiresAt: latestRequest.expiresAt.toISOString(),
-              resendAvailableAt: latestRequest.resendAvailableAt.toISOString(),
-              createdAt: latestRequest.createdAt.toISOString(),
-            }
-          : null,
-      lastRequest: latestRequest
-        ? {
-            requestId: latestRequest.id,
-            maskedPhoneNumber: maskPhoneNumber(latestRequest.phoneNumber),
-            status: latestRequest.status,
-            expiresAt: latestRequest.expiresAt.toISOString(),
-            resendAvailableAt: latestRequest.resendAvailableAt.toISOString(),
-            approvedAt: latestRequest.approvedAt?.toISOString() ?? null,
-            rejectedAt: latestRequest.rejectedAt?.toISOString() ?? null,
-            rejectionReason: latestRequest.rejectionReason ?? null,
-            createdAt: latestRequest.createdAt.toISOString(),
-          }
-        : null,
+      enabled: this.telegram.enabled,
+      verified: !!user.phoneVerifiedAt,
+      maskedPhoneNumber: maskPhoneNumber(user.phoneNumber) || null,
+      discoverableByPhone:
+        !!user.phoneVerifiedAt && !!user.privacyPreference?.discoverableByPhone,
+      session: session && session.status !== 'COMPLETED' ? view(session) : null,
     };
   }
 
-  async createOrReplaceRequest(
-    userId: string,
-    rawPhoneNumber: string,
-    options: {
-      sessionId?: string;
-      isResend?: boolean;
-      isChange?: boolean;
-      ipAddress?: string | null;
-      userAgent?: string | null;
-    } = {},
-  ) {
-    if (!this.configured) {
-      throw new HttpException('WhatsApp verification is currently unavailable.', 503);
-    }
-
-    const { e164, hash } = this.requireValidPhone(rawPhoneNumber);
-    await this.expireStaleRequests(userId);
-    await this.ensurePhoneNotVerifiedByOtherUser(userId, hash);
-    const ipHash = hashChallengeCode('ip:' + (options.ipAddress ?? 'unknown'));
-
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: { phoneNumberHash: true, phoneVerifiedAt: true },
+  async status(actor: AuthenticatedPrincipal, id: string) {
+    await this.expire(actor.userId);
+    const row = await this.prisma.telegramPhoneSession.findFirst({
+      where: { id, ...owner(actor) },
     });
+    if (!row) throw new NotFoundException('Verification session not found.');
+    return view(row);
+  }
 
-    if (
-      user?.phoneVerifiedAt &&
-      user.phoneNumberHash === hash &&
-      !options.isChange
-    ) {
-      throw new ConflictException({
-        errorCode: 'PHONE_ALREADY_VERIFIED_BY_YOU',
-        message: 'This mobile number is already verified on your account.',
-      });
-    }
-
-    const rawChallenge = generateChallengeCode();
-    const challengeHash = hashChallengeCode(rawChallenge);
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + this.ttlSeconds * 1000);
-    const resendAvailableAt = new Date(
-      now.getTime() + this.resendSeconds * 1000,
+  async start(actor: AuthenticatedPrincipal, number: string, ip: string) {
+    const requestedPhone = normalizePhoneE164(number);
+    if (!requestedPhone)
+      throw new BadRequestException('Enter a valid mobile number.');
+    const { authorizationUrl, ...proof } = this.telegram.begin();
+    const phoneHash = hashPhoneNumber(requestedPhone)!;
+    const ipHash = digest(
+      this.config.get('DATA_ENCRYPTION_KEY', { infer: true }) + ':ip:' + ip,
     );
-
-    const created = await this.prisma.$transaction(async (tx) => {
+    const { userId } = actor;
+    const limit = this.config.get('PHONE_VERIFICATION_MAX_PER_HOUR', {
+      infer: true,
+    });
+    const result = await this.prisma.$transaction(async (tx) => {
+      // Serialize starts with confirmation and unlink. No provider calls run under this lock.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(8712381)`;
-      await this.enforceRateLimits(userId, hash, tx, ipHash);
-      const owner = await tx.user.findUniqueOrThrow({
+      const user = await tx.user.findUniqueOrThrow({
         where: { id: userId },
         select: { phoneVerifiedAt: true },
       });
+      if (user.phoneVerifiedAt) await this.requireRecent(tx, actor);
+      const recent = { createdAt: { gte: new Date(Date.now() - 3600000) } };
+      const sessions = tx.telegramPhoneSession;
       if (
-        owner.phoneVerifiedAt &&
-        (!options.sessionId ||
-          !(await tx.authSession.findFirst({
-            where: {
-              id: options.sessionId,
-              userId,
-              revokedAt: null,
-              lastReauthenticatedAt: {
-                gte: new Date(
-                  Date.now() -
-                    1000 *
-                      this.configService.get('REAUTH_WINDOW_SECONDS', {
-                        infer: true,
-                      }),
-                ),
-              },
-            },
-          })))
+        (await sessions.count({ where: { userId, ...recent } })) >= limit ||
+        (await sessions.count({ where: { phoneHash, ...recent } })) >=
+          limit * 2 ||
+        (await sessions.count({ where: { ipHash, ...recent } })) >= 30
       )
-        throw new ForbiddenException(
-          'Sign in again before changing your verified number.',
+        throw new HttpException(
+          'Too many verification attempts. Try later.',
+          429,
         );
-      // Invalidate any previous active pending challenges for this user.
-      await tx.phoneVerificationRequest.updateMany({
-        where: { userId, status: PhoneVerificationStatus.PENDING },
-        data: { status: PhoneVerificationStatus.CANCELLED },
-      });
 
-      return tx.phoneVerificationRequest.create({
-        data: {
-          userId,
-          phoneNumber: e164,
-          ipHash,
-          phoneNumberHash: hash,
-          challengeHash,
-          status: PhoneVerificationStatus.PENDING,
-          expiresAt,
-          resendAvailableAt,
-        },
-        select: {
-          id: true,
-          status: true,
-          expiresAt: true,
-          resendAvailableAt: true,
-          createdAt: true,
+      const previous = await sessions.findFirst({
+        where: { userId, status: { in: live } },
+        include: {
+          authSession: { select: { revokedAt: true, expiresAt: true } },
         },
       });
-    });
-
-    await this.securityLogger.record({
-      eventType: options.isChange
-        ? 'PHONE_VERIFICATION_CHANGE_REQUESTED'
-        : options.isResend
-          ? 'PHONE_VERIFICATION_RESENT'
-          : 'PHONE_VERIFICATION_REQUESTED',
-      userId,
-      ipAddress: options.ipAddress ?? null,
-      userAgent: options.userAgent ?? null,
-      metadata: {
-        requestId: created.id,
-        maskedPhone: maskPhoneNumber(e164),
-      },
-    });
-
-    // Return the raw challenge ONLY on creation/resend; never persist or log it.
-    return {
-      requestId: created.id,
-      status: created.status,
-      challenge: rawChallenge,
-      maskedPhoneNumber: maskPhoneNumber(e164),
-      businessNumber: this.configService.get('WHATSAPP_BUSINESS_NUMBER', { infer: true }),
-      expiresAt: created.expiresAt.toISOString(),
-      resendAvailableAt: created.resendAvailableAt.toISOString(),
-    };
-  }
-
-  async resendRequest(
-    userId: string,
-    rawPhoneNumber?: string,
-    meta?: {
-      sessionId?: string;
-      ipAddress?: string | null;
-      userAgent?: string | null;
-    },
-  ) {
-    await this.expireStaleRequests(userId);
-    let targetPhone = rawPhoneNumber?.trim();
-    if (!targetPhone) {
-      const latest = await this.prisma.phoneVerificationRequest.findFirst({
-        where: { userId, status: PhoneVerificationStatus.PENDING },
-        orderBy: { createdAt: 'desc' },
-        select: { phoneNumber: true },
-      });
-      targetPhone = latest?.phoneNumber;
-    }
-    if (!targetPhone) {
-      throw new NotFoundException({
-        errorCode: 'NO_PENDING_VERIFICATION',
-        message: 'No pending verification request found to resend.',
-      });
-    }
-    return this.createOrReplaceRequest(userId, targetPhone, {
-      isResend: true,
-      sessionId: meta?.sessionId,
-      ipAddress: meta?.ipAddress,
-      userAgent: meta?.userAgent,
-    });
-  }
-
-  async cancelRequest(
-    userId: string,
-    meta?: { ipAddress?: string | null; userAgent?: string | null },
-  ) {
-    const result = await this.prisma.phoneVerificationRequest.updateMany({
-      where: { userId, status: PhoneVerificationStatus.PENDING },
-      data: { status: PhoneVerificationStatus.CANCELLED },
-    });
-
-    if (result.count > 0) {
-      await this.securityLogger.record({
-        eventType: 'PHONE_VERIFICATION_CANCELLED',
-        userId,
-        ipAddress: meta?.ipAddress ?? null,
-        userAgent: meta?.userAgent ?? null,
-        metadata: { cancelledCount: result.count },
-      });
-    }
-
-    return { cancelled: result.count > 0 };
-  }
-
-  async updateDiscoveryPreference(
-    userId: string,
-    _discoverableByPhone: boolean,
-  ) {
-    const pref = await this.prisma.userPrivacyPreference.upsert({
-      where: { userId },
-      create: {
-        userId,
-        discoverableByPhone: true,
-      },
-      update: {
-        discoverableByPhone: true,
-      },
-      select: { discoverableByPhone: true },
-    });
-    return { discoverableByPhone: pref.discoverableByPhone };
-  }
-
-  // Called only after authenticating the original Meta notification bytes.
-  async receive(sender: string, body: string) {
-    const challenge = body.trim().match(/^Verify my Artha account: (AR-[A-Z2-9]{24})\nOnly send this if you started verification in Artha\.$/)?.[1];
-    if (!challenge || !/^[1-9]\d{7,14}$/.test(sender)) return;
-    const phone = normalizePhoneE164('+' + sender);
-    if (!phone) return;
-    const phoneNumberHash = hashPhoneNumber(phone)!;
-    const challengeHash = hashChallengeCode(challenge);
-    let verifiedUserId: string | null = null;
-    await this.prisma.$transaction(async tx => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(8712381)`;
-      const now = new Date();
-      const request = await tx.phoneVerificationRequest.findFirst({
-        where: {
-          challengeHash, phoneNumberHash, status: 'PENDING', expiresAt: { gt: now },
-          user: { status: UserStatus.ACTIVE, isActive: true, deletedAt: null },
-        },
-        select: { id: true, userId: true },
-      });
-      if (!request) return;
-      const { userId, id } = request;
-      const owner = await tx.user.findUnique({ where: { phoneNumberHash }, select: { id: true } });
-      if (owner && owner.id !== userId) {
-        await tx.phoneVerificationRequest.updateMany({
-          where: { id, status: 'PENDING' }, data: { status: 'CANCELLED' },
+      if (previous) {
+        const now = new Date();
+        if (
+          previous.expiresAt > now &&
+          !previous.authSession.revokedAt &&
+          previous.authSession.expiresAt > now
+        )
+          throw new ConflictException(
+            'Verification is already in progress. Finish or cancel it on the original device.',
+          );
+        await sessions.update({
+          where: { id: previous.id },
+          data: { status: 'EXPIRED', ...clearEvidence },
         });
-        return;
       }
-      const claimed = await tx.phoneVerificationRequest.updateMany({
-        where: { id, status: 'PENDING', expiresAt: { gt: now } },
-        data: { status: 'APPROVED', approvedAt: now },
-      });
-      if (claimed.count !== 1) return;
-      await tx.user.update({
-        where: { id: userId },
-        data: { phoneNumber: phone, phoneNumberHash, phoneVerifiedAt: now,
-          phoneVerificationMethod: PhoneVerificationMethod.WHATSAPP_INBOUND },
-      });
-      await tx.userPrivacyPreference.upsert({
-        where: { userId },
-        create: { userId, discoverableByPhone: true },
-        update: { discoverableByPhone: true },
+      const row = await sessions.create({
+        data: {
+          ...owner(actor),
+          ...proof,
+          requestedPhone,
+          phoneHash,
+          ipHash,
+          expiresAt: new Date(
+            Date.now() +
+              this.config.get('PHONE_VERIFICATION_TTL_SECONDS', {
+                infer: true,
+              }) *
+                1000,
+          ),
+        },
       });
       await tx.securityEvent.create({
-        data: { eventType: 'PHONE_OWNERSHIP_VERIFIED', userId, metadata: { requestId: id, method: 'WHATSAPP_INBOUND' } },
+        data: {
+          userId,
+          sessionId: actor.sessionId,
+          eventType: 'TELEGRAM_PHONE_STARTED',
+          metadata: { requestId: row.id },
+        },
       });
-      verifiedUserId = userId;
+      return view(row);
     });
-    if (verifiedUserId) {
-      await this.guestReconciliation
-        .autoLinkMatchingGuestsForUser(verifiedUserId)
-        .catch(() => {});
+    return { ...result, authorizationUrl };
+  }
+
+  async callback(state: string, code?: string, error?: string) {
+    if (!this.telegram.enabled || !/^[\w-]{43}$/.test(state)) return false;
+    const stateHash = digest(state);
+    const now = new Date();
+    const sessions = this.prisma.telegramPhoneSession;
+    const row = await sessions.findFirst({
+      where: {
+        stateHash,
+        status: 'PENDING',
+        expiresAt: { gt: now },
+        authSession: { revokedAt: null, expiresAt: { gt: now } },
+        user: { status: 'ACTIVE', isActive: true, deletedAt: null },
+      },
+    });
+    if (!row?.pkceVerifier) return false;
+    const where = { id: row.id, expiresAt: { gt: now } };
+    const claimed = await sessions.updateMany({
+      where: { ...where, status: 'PENDING' },
+      data: { status: 'PROCESSING', pkceVerifier: null },
+    });
+    if (!claimed.count) return false;
+
+    let evidence: { phone: string; subject: string } | undefined;
+    let reason = error === 'access_denied' ? 'CANCELLED' : 'CODE_REJECTED';
+    if (!error && code && code.length <= 4096) {
+      try {
+        const result = await this.telegram.exchange(
+          code,
+          row.pkceVerifier,
+          row.nonceHash,
+        );
+        if (result.phone === row.requestedPhone) evidence = result;
+        else reason = 'PHONE_MISMATCH';
+      } catch (err) {
+        reason =
+          err instanceof TelegramError ? err.reason : 'PROVIDER_UNAVAILABLE';
+      }
     }
+    const updated = await sessions.updateMany({
+      where: {
+        id: row.id,
+        status: 'PROCESSING',
+        expiresAt: { gt: new Date() },
+        authSession: { revokedAt: null, expiresAt: { gt: new Date() } },
+      },
+      data: evidence
+        ? {
+            status: 'VERIFIED',
+            verifiedAt: new Date(),
+            verifiedPhone: evidence.phone,
+            providerSubject: evidence.subject,
+          }
+        : {
+            status: reason === 'CANCELLED' ? 'CANCELLED' : 'FAILED',
+            failureReason: reason,
+          },
+    });
+    return !!evidence && updated.count === 1;
+  }
+
+  async confirm(actor: AuthenticatedPrincipal, id: string) {
+    if (!this.telegram.enabled)
+      throw new HttpException(
+        'Telegram verification is currently unavailable.',
+        503,
+      );
+    const { userId } = actor;
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(8712381)`;
+        const row = await tx.telegramPhoneSession.findFirst({
+          where: { id, ...owner(actor) },
+        });
+        if (!row)
+          throw new NotFoundException('Verification session not found.');
+        if (
+          row.status !== 'VERIFIED' ||
+          !row.providerSubject ||
+          !row.verifiedPhone ||
+          row.verifiedPhone !== row.requestedPhone ||
+          hashPhoneNumber(row.verifiedPhone) !== row.phoneHash
+        )
+          throw new ConflictException(
+            'Verification is not ready or was already used.',
+          );
+        const current = await tx.user.findUniqueOrThrow({
+          where: { id: userId },
+          select: { phoneVerifiedAt: true },
+        });
+        if (current.phoneVerifiedAt) await this.requireRecent(tx, actor);
+        const telegramSubjectHash = digest('telegram:' + row.providerSubject);
+        const now = new Date();
+        // Consume the evidence and update the user in the same commit.
+        const claimed = await tx.telegramPhoneSession.updateMany({
+          where: {
+            id,
+            status: 'VERIFIED',
+            expiresAt: { gt: now },
+            authSession: { revokedAt: null, expiresAt: { gt: now } },
+          },
+          data: { status: 'COMPLETED', consumedAt: now, ...clearEvidence },
+        });
+        if (!claimed.count)
+          throw new ConflictException('Verification expired or was cancelled.');
+        await tx.user.update({
+          where: {
+            id: userId,
+            isActive: true,
+            status: 'ACTIVE',
+            deletedAt: null,
+          },
+          data: {
+            phoneNumber: row.verifiedPhone,
+            phoneNumberHash: row.phoneHash,
+            phoneVerifiedAt: now,
+            phoneVerificationMethod: 'TELEGRAM_OIDC',
+            telegramSubjectHash,
+          },
+        });
+        await tx.userPrivacyPreference.updateMany({
+          where: { userId },
+          data: { discoverableByPhone: false },
+        });
+        await tx.securityEvent.create({
+          data: {
+            userId,
+            sessionId: actor.sessionId,
+            eventType: 'PHONE_OWNERSHIP_VERIFIED',
+            metadata: { requestId: id, method: 'TELEGRAM_OIDC' },
+          },
+        });
+        return { verified: true };
+      });
+    } catch (error) {
+      if ((error as { code?: string }).code === 'P2002') throw duplicate();
+      throw error;
+    }
+  }
+
+  async cancel(actor: AuthenticatedPrincipal, id: string) {
+    const result = await this.prisma.telegramPhoneSession.updateMany({
+      where: { id, ...owner(actor), status: { in: live } },
+      data: { status: 'CANCELLED', ...clearEvidence },
+    });
+    if (!result.count)
+      throw new NotFoundException('No active verification found.');
+    return { cancelled: true };
+  }
+
+  async unlink(actor: AuthenticatedPrincipal) {
+    const { userId } = actor;
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(8712381)`;
+      await this.requireRecent(tx, actor);
+      await tx.telegramPhoneSession.updateMany({
+        where: { userId, status: { in: live } },
+        data: { status: 'CANCELLED', ...clearEvidence },
+      });
+      await tx.user.update({
+        where: { id: userId },
+        data: {
+          phoneNumber: null,
+          phoneVerifiedAt: null,
+          phoneVerificationMethod: null,
+          phoneNumberHash: null,
+          telegramSubjectHash: null,
+        },
+      });
+      await tx.userPrivacyPreference.updateMany({
+        where: { userId },
+        data: { discoverableByPhone: false },
+      });
+      await tx.securityEvent.create({
+        data: {
+          userId,
+          sessionId: actor.sessionId,
+          eventType: 'PHONE_UNLINKED',
+        },
+      });
+      return { verified: false };
+    });
+  }
+
+  async discovery(userId: string, discoverableByPhone: boolean) {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(8712381)`;
+      if (
+        discoverableByPhone &&
+        !(await tx.user.count({
+          where: { id: userId, phoneVerifiedAt: { not: null } },
+        }))
+      )
+        throw new ForbiddenException('Verify your mobile number first.');
+      return tx.userPrivacyPreference.upsert({
+        where: { userId },
+        create: { userId, discoverableByPhone },
+        update: { discoverableByPhone },
+        select: { discoverableByPhone: true },
+      });
+    });
   }
 }

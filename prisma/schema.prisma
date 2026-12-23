@@ -96,6 +96,8 @@ model User {
   phoneNumberHash         String?                  @unique @db.Char(64)
   phoneVerifiedAt         DateTime?                @db.Timestamptz(3)
   phoneVerificationMethod PhoneVerificationMethod?
+  telegramSubjectHash String? @unique @db.Char(64)
+  telegramPhoneSessions TelegramPhoneSession[]
   /// UPI VPA (e.g. name@okhdfc). Shown only to people the user has a balance with, to pay them.
   upiId              String?    @db.Text
   /// IANA zone that defines "today", "this month", etc. for this user's data.
@@ -181,6 +183,7 @@ model AuthIdentity {
 }
 
 model AuthSession {
+  telegramPhoneSessions TelegramPhoneSession[]
   id                    String    @id @default(uuid()) @db.Uuid
   userId                String    @db.Uuid
   deviceName            String
@@ -1225,6 +1228,7 @@ model SpendGoal {
 enum PhoneVerificationMethod {
   WHATSAPP_MANUAL
   WHATSAPP_INBOUND
+  TELEGRAM_OIDC
 }
 
 enum PhoneVerificationStatus {
@@ -1257,6 +1261,45 @@ enum ReminderStatus {
   FAILED
 }
 
+enum TelegramPhoneStatus {
+  PENDING
+  PROCESSING
+  VERIFIED
+  COMPLETED
+  FAILED
+  EXPIRED
+  CANCELLED
+}
+
+model TelegramPhoneSession {
+  id String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  authSessionId String @db.Uuid
+  requestedPhone String
+  phoneHash String @db.Char(64)
+  ipHash String @db.Char(64)
+  stateHash String @unique @db.Char(64)
+  nonceHash String @db.Char(64)
+  pkceVerifier String?
+  status TelegramPhoneStatus @default(PENDING)
+  verifiedPhone String?
+  providerSubject String?
+  failureReason String? @db.VarChar(48)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+  verifiedAt DateTime? @db.Timestamptz(3)
+  consumedAt DateTime? @db.Timestamptz(3)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  authSession AuthSession @relation(fields: [authSessionId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([authSessionId])
+  @@index([phoneHash, createdAt])
+  @@index([ipHash, createdAt])
+  @@index([status, expiresAt])
+}
+
+/// Historical verification audit records only. New requests use TelegramPhoneSession.
 model PhoneVerificationRequest {
   ipHash String? @db.Char(64)
   @@index([ipHash, createdAt])

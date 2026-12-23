@@ -1,4 +1,5 @@
-import { createHash, createHmac } from 'node:crypto';
+import { TelegramOidcProvider, TelegramError } from '../src/phone-verification/telegram-oidc.provider';
+import { createHash } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { AuthProvider, UserStatus } from '@prisma/client';
@@ -112,92 +113,288 @@ describe('Artha Authentication & Authorization E2E Suite', () => {
     await app.close();
   });
 
-  it('protects verification, single-use invitations and live payment links',async()=>{
-    const register=async(name:string)=>{
-      const email=name+'@example.org',password='LocalPass#2026';
-      await http().post('/api/v1/auth/register').send({displayName:name,email,password}).expect(201);
-      const code=mailService.getLatestTestOutboxMessage(email,'OTP_VERIFICATION')!.testOnlySecret;
-      const data=payload(await http().post('/api/v1/auth/email/verification/confirm').send({email,password,code,deviceName:'Test device',platform:'ios'}).expect(200));
-      const auth='Bearer '+data.accessToken;
-      return {auth,id:data.user.id as string,post:(path:string,body:object={})=>http().post('/api/v1/'+path).set('Authorization',auth).send(body),get:(path:string)=>http().get('/api/v1/'+path).set('Authorization',auth)};
+  it('protects verification, single-use invitations and live payment links', async () => {
+    const register = async (name: string) => {
+      const email = name + '@example.org',
+        password = 'LocalPass#2026';
+      await http()
+        .post('/api/v1/auth/register')
+        .send({ displayName: name, email, password })
+        .expect(201);
+      const code = mailService.getLatestTestOutboxMessage(
+        email,
+        'OTP_VERIFICATION',
+      )!.testOnlySecret;
+      const data = payload(
+        await http()
+          .post('/api/v1/auth/email/verification/confirm')
+          .send({
+            email,
+            password,
+            code,
+            deviceName: 'Test device',
+            platform: 'ios',
+          })
+          .expect(200),
+      );
+      const auth = 'Bearer ' + data.accessToken;
+      return {
+        auth,
+        id: data.user.id as string,
+        post: (path: string, body: object = {}) =>
+          http()
+            .post('/api/v1/' + path)
+            .set('Authorization', auth)
+            .send(body),
+        get: (path: string) =>
+          http()
+            .get('/api/v1/' + path)
+            .set('Authorization', auth),
+      };
     };
-    const admin=await register('Owner'),jay=await register('Friend'),third=await register('Other');
-    const webhook = '/api/v1/webhooks/whatsapp';
-    await http().get(webhook).query({
-      'hub.mode': 'subscribe', 'hub.verify_token': process.env.WHATSAPP_VERIFY_TOKEN, 'hub.challenge': '12345',
-    }).expect(200, '12345');
-    await http().get(webhook).query({'hub.mode':'subscribe','hub.verify_token':'invalid','hub.challenge':'12345'}).expect(403);
-    const deliver = (challenge: string, from: string, receiver = '123456', valid = true) => {
-      const body = JSON.stringify({
-        object: 'whatsapp_business_account',
-        entry: [{ changes: [{ field:'messages', value: {
-          messaging_product:'whatsapp', metadata:{ phone_number_id: receiver },
-          messages: [{ type:'text', from, text: {
-            body: 'Verify my Artha account: ' + challenge + '\nOnly send this if you started verification in Artha.',
-          } }],
-        } }] }],
+    const owner = await register('Owner'),
+      jay = await register('Friend'),
+      third = await register('Other');
+    const number = '9876543210';
+    const base = 'auth/phone/telegram/';
+    const start = (actor: typeof jay, phoneNumber: string) =>
+      actor.post(base + 'start', { phoneNumber });
+    const provider = app.get(TelegramOidcProvider);
+    const exchange = jest
+      .spyOn(provider, 'exchange')
+      .mockImplementation(async (code) => {
+        if (code === 'offline') throw new TelegramError('PROVIDER_UNAVAILABLE');
+        return { phone: '+91' + code, subject: 'telegram-' + code };
       });
-      const signature = createHmac('sha256', valid ? process.env.WHATSAPP_APP_SECRET! : 'invalid').update(body).digest('hex');
-      return http().post(webhook).set('Content-Type','application/json')
-        .set('X-Hub-Signature-256', 'sha256=' + signature).send(body);
-    };
-    const number='9876543210';
-    const issue=(actor:typeof jay,phoneNumber:string)=>actor.post('phone-verification/request',{phoneNumber});
-    await issue(jay,'111111').expect(400);
-    const {challenge,requestId}=payload(await issue(jay,number).expect(201));
-    await admin.post('admin/phone-verifications/'+requestId+'/approve').expect(404);
-    await deliver(challenge,'919876543210','123456',false).expect(403);
-    await deliver(challenge,'919876543212').expect(200);
-    await deliver(challenge,'919876543210','999999').expect(200);
-    expect(payload(await jay.get('phone-verification/status')).isVerified).toBe(false);
-    await jay.post('phone-verification/resend').expect(429);
-    await Promise.all([deliver(challenge,'919876543210').expect(200),deliver(challenge,'919876543210').expect(200)]);
-    expect(await prisma.securityEvent.count({where:{userId:jay.id,eventType:'PHONE_OWNERSHIP_VERIFIED'}})).toBe(1);
-    await issue(third,number).expect(409);
-    expect(payload(await jay.get('phone-verification/status')).phoneNumber).toEqual('+919876543210');
-    const self=payload(await issue(admin,'9876543211').expect(201));
-    await deliver(self.challenge,'919876543211').expect(200);
-    const other=payload(await issue(third,'9876543212').expect(201));
-    await prisma.phoneVerificationRequest.update({where:{id:other.requestId},data:{expiresAt:new Date(0)}});
-    await deliver(other.challenge,'919876543212').expect(200);
-    expect(payload(await third.get('phone-verification/status')).lastRequest.status).toBe('EXPIRED');
-    expect(payload(await third.get('phone-verification/status')).isVerified).toBe(false);
-    const lookup=async()=>payload(await jay.post('contacts/match',{phoneNumbers:['9876543211',number]})).matches;
+    const callback = (session: { authorizationUrl: string }, code: string) =>
+      http()
+        .get('/auth/telegram/callback')
+        .query({
+          code,
+          state: new URL(session.authorizationUrl).searchParams.get('state'),
+        });
+    const status = async (actor: typeof jay, id: string) =>
+      payload(await actor.get(base + 'status/' + id).expect(200));
+    await start(jay, '111111').expect(400);
+    const starts = await Promise.all([start(jay, number), start(jay, number)]);
+    expect(starts.map((x) => x.status).sort((a, b) => a - b)).toEqual([
+      201, 409,
+    ]);
+    const first = payload(starts.find((x) => x.status === 201)!);
+    const { sessionId } = first;
+    const url = new URL(first.authorizationUrl);
+    expect(url.searchParams.get('scope')).toBe('openid phone');
+    expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(first.pkceVerifier).toBeUndefined();
+    const [stored] = await prisma.$queryRaw<
+      Array<{ pkceVerifier: string; requestedPhone: string }>
+    >`SELECT "pkceVerifier","requestedPhone" FROM "TelegramPhoneSession" WHERE id=${sessionId}::uuid`;
+    expect(stored.pkceVerifier).toMatch(/^enc:v1:/);
+    expect(stored.requestedPhone).toMatch(/^enc:v1:/);
+    await third.get(base + 'status/' + sessionId).expect(404);
+    await third.post(base + 'cancel', { sessionId }).expect(404);
+    await http()
+      .get('/auth/telegram/callback')
+      .query({ code: number, state: 'x'.repeat(43) })
+      .expect(200);
+    expect(exchange).not.toHaveBeenCalled();
+    await Promise.all([
+      callback(first, number).expect(200),
+      callback(first, number).expect(200),
+    ]);
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(
+      createHash('sha256')
+        .update(exchange.mock.calls[0][1])
+        .digest('base64url'),
+    ).toBe(url.searchParams.get('code_challenge'));
+    expect((await status(jay, sessionId)).status).toBe('VERIFIED');
+    expect(payload(await jay.get('auth/phone')).verified).toBe(false);
+    await third.post(base + 'confirm', { sessionId }).expect(404);
+    const confirms = await Promise.all([
+      jay.post(base + 'confirm', { sessionId }),
+      jay.post(base + 'confirm', { sessionId }),
+    ]);
+    expect(confirms.map((x) => x.status).sort((a, b) => a - b)).toEqual([
+      201, 409,
+    ]);
+    expect((await status(jay, sessionId)).status).toBe('COMPLETED');
+    const duplicate = payload(await start(third, number).expect(201));
+    await callback(duplicate, number).expect(200);
+    await third
+      .post(base + 'confirm', { sessionId: duplicate.sessionId })
+      .expect(409);
+    await third
+      .post(base + 'cancel', { sessionId: duplicate.sessionId })
+      .expect(201);
+    const cancelled = payload(await start(third, '9876543212').expect(201));
+    await third
+      .post(base + 'cancel', { sessionId: cancelled.sessionId })
+      .expect(201);
+    await callback(cancelled, '9876543212').expect(200);
+    expect((await status(third, cancelled.sessionId)).status).toBe('CANCELLED');
+    const expired = payload(await start(third, '9876543212').expect(201));
+    await prisma.telegramPhoneSession.update({
+      where: { id: expired.sessionId },
+      data: { expiresAt: new Date(0) },
+    });
+    await callback(expired, '9876543212').expect(200);
+    expect((await status(third, expired.sessionId)).status).toBe('EXPIRED');
+    for (const [code, reason] of [
+      ['9876543211', 'PHONE_MISMATCH'],
+      ['offline', 'PROVIDER_UNAVAILABLE'],
+    ]) {
+      const failed = payload(await start(third, '9876543212').expect(201));
+      await callback(failed, code).expect(200);
+      expect((await status(third, failed.sessionId)).failureReason).toBe(
+        reason,
+      );
+    }
+    const self = payload(await start(owner, '9876543211').expect(201));
+    await callback(self, '9876543211').expect(200);
+    await owner
+      .post(base + 'confirm', { sessionId: self.sessionId })
+      .expect(201);
+    const lookup = async () =>
+      payload(
+        await jay.post('contacts/match', {
+          phoneNumbers: ['9876543211', number],
+        }),
+      ).matches;
     expect(await lookup()).toEqual([]);
-    await http().patch('/api/v1/users/me/phone-discovery').set('Authorization',admin.auth).send({discoverableByPhone:true}).expect(200);
-    expect(await lookup()).toEqual([expect.objectContaining({contactIndex:0,userId:admin.id})]);
-    const revoked=payload(await admin.post('invitations/friend'));
-    await admin.post('invitations/'+revoked.invitation.id+'/revoke').expect(201);
-    expect((await jay.post('invitations/friend/'+revoked.token+'/accept')).status).toBeGreaterThanOrEqual(400);
-    const invite=payload(await admin.post('invitations/friend').expect(201));
-    await http().get('/invite/'+invite.token).expect('Content-Type',/text\/html/).expect(200);
-    await jay.post('invitations/friend/'+invite.token+'/accept').expect(201);
-    expect((await third.post('invitations/friend/'+invite.token+'/accept')).status).toBeGreaterThanOrEqual(400);
-    const pair=[admin.id,jay.id].sort().join(':');
-    const projection=await prisma.balanceProjection.create({data:{context:'DIRECT',contextKey:'direct:'+pair,directPairKey:pair,participantKey:'u:'+admin.id,userId:admin.id,currency:'INR',netBalanceMinor:200000n}});
-    try{
-      const request=payload(await admin.post('payment-requests',{debtorId:jay.id}).expect(201));
+    await http()
+      .patch('/api/v1/users/me/phone-discovery')
+      .set('Authorization', owner.auth)
+      .send({ discoverableByPhone: true })
+      .expect(200);
+    expect(await lookup()).toEqual([
+      expect.objectContaining({ contactIndex: 0, userId: owner.id }),
+    ]);
+    await prisma.authSession.updateMany({
+      where: { userId: owner.id },
+      data: { lastReauthenticatedAt: null },
+    });
+    const unlink = () =>
+      http().delete('/api/v1/auth/phone').set('Authorization', owner.auth);
+    await unlink().expect(403);
+    await start(owner, '9876543213').expect(403);
+    await prisma.authSession.updateMany({
+      where: { userId: owner.id },
+      data: { lastReauthenticatedAt: new Date() },
+    });
+    await start(owner, '9876543213').expect(429);
+    currentTestIp = '10.0.1.22';
+    const replacementSession = payload(
+      await start(owner, '9876543213').expect(201),
+    );
+    await callback(replacementSession, '9876543213').expect(200);
+    expect(await lookup()).toHaveLength(1);
+    await owner
+      .post(base + 'confirm', { sessionId: replacementSession.sessionId })
+      .expect(201);
+    expect(await lookup()).toHaveLength(0);
+    expect(payload(await owner.get('auth/phone')).discoverableByPhone).toBe(
+      false,
+    );
+    await unlink().expect(200);
+    expect(payload(await owner.get('auth/phone')).verified).toBe(false);
+    const denied = payload(await start(owner, '9876543213').expect(201));
+    const deniedState = new URL(denied.authorizationUrl).searchParams.get(
+      'state',
+    );
+    const page = await http()
+      .get('/auth/telegram/callback')
+      .query({ state: deniedState, error: 'access_denied' })
+      .expect(200);
+    expect(page.headers['cache-control']).toBe('no-store');
+    expect(page.text).not.toContain(deniedState);
+    expect((await status(owner, denied.sessionId)).status).toBe('CANCELLED');
+    exchange.mockRestore();
+    const revoked = payload(await owner.post('invitations/friend'));
+    await owner
+      .post('invitations/' + revoked.invitation.id + '/revoke')
+      .expect(201);
+    expect(
+      (await jay.post('invitations/friend/' + revoked.token + '/accept'))
+        .status,
+    ).toBeGreaterThanOrEqual(400);
+    const invite = payload(await owner.post('invitations/friend').expect(201));
+    await http()
+      .get('/invite/' + invite.token)
+      .expect('Content-Type', /text\/html/)
+      .expect(200);
+    await jay
+      .post('invitations/friend/' + invite.token + '/accept')
+      .expect(201);
+    expect(
+      (await third.post('invitations/friend/' + invite.token + '/accept'))
+        .status,
+    ).toBeGreaterThanOrEqual(400);
+    const pair = [owner.id, jay.id].sort().join(':');
+    const projection = await prisma.balanceProjection.create({
+      data: {
+        context: 'DIRECT',
+        contextKey: 'direct:' + pair,
+        directPairKey: pair,
+        participantKey: 'u:' + owner.id,
+        userId: owner.id,
+        currency: 'INR',
+        netBalanceMinor: 200000n,
+      },
+    });
+    try {
+      const request = payload(
+        await owner.post('payment-requests', { debtorId: jay.id }).expect(201),
+      );
       expect(request.paymentRequest.amountMinor).toBe('200000');
-      const reminders='payment-requests/'+request.paymentRequest.id+'/reminders';
-      const attempt=payload(await admin.post(reminders,{channel:'WHATSAPP'}).expect(201)).reminder;
+      const reminders =
+        'payment-requests/' + request.paymentRequest.id + '/reminders';
+      const attempt = payload(
+        await owner.post(reminders, { channel: 'WHATSAPP' }).expect(201),
+      ).reminder;
       expect(attempt.status).toBe('CREATED');
-      const mark=(id:string,status:string)=>http().patch('/api/v1/'+reminders+'/'+id).set('Authorization',admin.auth).send({status});
-      await mark(attempt.id,'FAILED').expect(200);
-      const retry=payload(await admin.post(reminders).expect(201)).reminder;
-      await mark(retry.id,'USER_CONFIRMED_SENT').expect(200);
-      await mark(retry.id,'CANCELLED').expect(409);
-      const replacement=payload(await admin.post('payment-requests',{debtorId:jay.id}).expect(201));
-      await admin.post('payment-requests/'+replacement.paymentRequest.id+'/reminders').expect(429);
-      const path='payment-requests/link/'+request.token;
+      const mark = (id: string, status: string) =>
+        http()
+          .patch('/api/v1/' + reminders + '/' + id)
+          .set('Authorization', owner.auth)
+          .send({ status });
+      await mark(attempt.id, 'FAILED').expect(200);
+      const retry = payload(await owner.post(reminders).expect(201)).reminder;
+      await mark(retry.id, 'USER_CONFIRMED_SENT').expect(200);
+      await mark(retry.id, 'CANCELLED').expect(409);
+      const replacement = payload(
+        await owner.post('payment-requests', { debtorId: jay.id }).expect(201),
+      );
+      await owner
+        .post(
+          'payment-requests/' + replacement.paymentRequest.id + '/reminders',
+        )
+        .expect(429);
+      const path = 'payment-requests/link/' + request.token;
       await third.get(path).expect(403);
-      await prisma.balanceProjection.update({where:{id:projection.id},data:{netBalanceMinor:150000n}});
-      expect(payload(await jay.get(path)).paymentRequest.status).toBe('SUPERSEDED');
-      await admin.post('payment-requests/'+request.paymentRequest.id+'/reminders').expect(400);
-      const next=payload(await admin.post('payment-requests',{debtorId:jay.id}).expect(201));
+      await prisma.balanceProjection.update({
+        where: { id: projection.id },
+        data: { netBalanceMinor: 150000n },
+      });
+      expect(payload(await jay.get(path)).paymentRequest.status).toBe(
+        'SUPERSEDED',
+      );
+      await owner
+        .post('payment-requests/' + request.paymentRequest.id + '/reminders')
+        .expect(400);
+      const next = payload(
+        await owner.post('payment-requests', { debtorId: jay.id }).expect(201),
+      );
       expect(next.paymentRequest.amountMinor).toBe('150000');
-      await jay.post('payment-requests/'+next.paymentRequest.id+'/report-paid').expect(201);
-      expect(await prisma.settlement.count({where:{payerUserId:jay.id}})).toBe(0);
-    }finally{await prisma.balanceProjection.delete({where:{id:projection.id}})}
+      await jay
+        .post('payment-requests/' + next.paymentRequest.id + '/report-paid')
+        .expect(201);
+      expect(
+        await prisma.settlement.count({ where: { payerUserId: jay.id } }),
+      ).toBe(0);
+    } finally {
+      await prisma.balanceProjection.delete({ where: { id: projection.id } });
+    }
   });
 
   describe('1. Registration, Input Validation, Duplicate Email & OTP Verification', () => {

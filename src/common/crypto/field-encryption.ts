@@ -17,6 +17,7 @@ const IV_BYTES = 12;
 export const ENCRYPTED_MODEL_FIELDS: Record<string, ReadonlySet<string>> = {
   User: new Set(['bio', 'phoneNumber', 'upiId']),
   PhoneVerificationRequest: new Set(['phoneNumber']),
+  TelegramPhoneSession: new Set(['requestedPhone', 'verifiedPhone', 'pkceVerifier', 'providerSubject']),
   Account: new Set(['institution']),
   Transaction: new Set(['payee', 'note']),
   ExpenseGroup: new Set(['description']),

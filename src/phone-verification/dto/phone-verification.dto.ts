@@ -1,6 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
 import {
   IsBoolean,
+  IsUUID,
   IsString,
   MaxLength,
   MinLength,
@@ -12,6 +13,11 @@ export class RequestPhoneVerificationDto {
   @MinLength(6)
   @MaxLength(24)
   phoneNumber!: string;
+}
+
+export class PhoneSessionDto {
+  @IsUUID()
+  sessionId!: string;
 }
 
 export class UpdatePhoneDiscoveryDto {

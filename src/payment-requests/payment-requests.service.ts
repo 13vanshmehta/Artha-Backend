@@ -258,6 +258,7 @@ export class PaymentRequestsService {
       avatarUrl: string | null;
       phoneNumber?: string | null;
       phoneVerifiedAt?: Date | null;
+      privacyPreference?: { discoverableByPhone: boolean } | null;
       isActive?: boolean;
     };
     reminders?: Array<{
@@ -300,9 +301,9 @@ export class PaymentRequestsService {
               id: row.debtor.id,
               displayName: row.debtor.displayName,
               avatarUrl: row.debtor.avatarUrl,
-              phoneVerified: Boolean(row.debtor.phoneVerifiedAt && row.debtor.isActive !== false),
+              phoneVerified: Boolean(row.status === 'ACTIVE' && row.debtor.privacyPreference?.discoverableByPhone && row.debtor.phoneVerifiedAt && row.debtor.isActive),
               phoneNumber:
-                row.debtor.phoneVerifiedAt && row.debtor.isActive !== false
+                row.status === 'ACTIVE' && row.debtor.privacyPreference?.discoverableByPhone && row.debtor.phoneVerifiedAt && row.debtor.isActive
                   ? row.debtor.phoneNumber ?? null
                   : null,
             },
@@ -424,6 +425,7 @@ export class PaymentRequestsService {
             avatarUrl: true,
             phoneNumber: true,
             phoneVerifiedAt: true,
+            privacyPreference: { select: { discoverableByPhone: true } },
             isActive: true,
           },
         },
@@ -477,6 +479,7 @@ export class PaymentRequestsService {
             avatarUrl: true,
             phoneNumber: true,
             phoneVerifiedAt: true,
+            privacyPreference: { select: { discoverableByPhone: true } },
             isActive: true,
           },
         },
@@ -593,6 +596,7 @@ export class PaymentRequestsService {
             avatarUrl: true,
             phoneNumber: true,
             phoneVerifiedAt: true,
+            privacyPreference: { select: { discoverableByPhone: true } },
             isActive: true,
           },
         },

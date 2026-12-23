@@ -1,5 +1,7 @@
 # Artha Backend
 
+[Telegram mobile verification setup](../docs/TELEGRAM_PHONE_VERIFICATION.md) covers the optional Account flow, server credentials, callback, migrations and device tests. Only the backend receives Telegram credentials. WhatsApp invitations and reminders remain user-sent.
+
 NestJS + Prisma + PostgreSQL API powering the Artha personal finance app. Authentication, session management, and account security are production-grade and implemented from scratch — this is not a starter template.
 
 ## 1. Architecture

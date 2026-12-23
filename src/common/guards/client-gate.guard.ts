@@ -29,7 +29,7 @@ function safeEqual(actual: string, expected: string): boolean {
  * Restricts API access to authorized Artha consumers.
  *
  * - Always allows OPTIONS preflight, the restricted root page (/), health
- *   probes, and HMAC-verified Meta WhatsApp webhooks (/api/v1/webhooks/whatsapp).
+ *   probes, and the state-protected Telegram callback and shared public landing pages.
  * - When `CLIENT_GATE_KEY` is configured in the environment, requires both
  *   `x-artha-client` (known client id) and matching `x-artha-app-key` using
  *   constant-time comparison.
@@ -45,7 +45,12 @@ export class ClientGateGuard implements CanActivate {
     if (req.method === 'OPTIONS') return true;
 
     const path = (req.originalUrl || req.url || '').split('?')[0];
-    if (PUBLIC_PATHS.has(path) || path.startsWith('/api/v1/webhooks/whatsapp')) {
+    if (
+      PUBLIC_PATHS.has(path) ||
+      (req.method === 'GET' &&
+        (path === '/auth/telegram/callback' ||
+          /^\/(?:invite|group\/invite|pay)\/[\w-]{32}$/.test(path)))
+    ) {
       return true;
     }
 
@@ -54,11 +59,19 @@ export class ClientGateGuard implements CanActivate {
       return true;
     }
 
-    const clientId = String(req.headers['x-artha-client'] || '').trim().toLowerCase();
+    const clientId = String(req.headers['x-artha-client'] || '')
+      .trim()
+      .toLowerCase();
     const providedKey = String(req.headers['x-artha-app-key'] || '').trim();
 
-    if (!ALLOWED_CLIENT_IDS.has(clientId) || !providedKey || !safeEqual(providedKey, expectedKey)) {
-      throw new ForbiddenException('Access restricted to authorized Artha clients.');
+    if (
+      !ALLOWED_CLIENT_IDS.has(clientId) ||
+      !providedKey ||
+      !safeEqual(providedKey, expectedKey)
+    ) {
+      throw new ForbiddenException(
+        'Access restricted to authorized Artha clients.',
+      );
     }
 
     return true;

@@ -453,6 +453,7 @@ export class SocialService {
     } else if (query.exactPhone) {
       const hash=hashPhoneNumber(query.exactPhone);
       if(!hash || !await this.prisma.user.count({where:{id:viewerId,phoneVerifiedAt:{not:null}}}))return {items:[],nextCursor:null};
+      where.privacyPreference = { is: { discoverableByPhone: true } };
       where.phoneNumberHash = hash;
       where.phoneVerifiedAt = { not: null };
     } else if (rawQuery && rawQuery.trim().length > 0) {
@@ -600,6 +601,7 @@ export class SocialService {
     }
     if (phoneHashSet.size > 0 && await this.prisma.user.count({where:{id:viewerId,phoneVerifiedAt:{not:null}}})) {
       orClauses.push({
+        privacyPreference: { is: { discoverableByPhone: true } },
         phoneNumberHash: { in: Array.from(phoneHashSet) },
         phoneVerifiedAt: { not: null },
       });
@@ -657,7 +659,7 @@ export class SocialService {
     const byPhoneHash = new Map<string, typeof users[number]>();
     for (const u of users) {
       if (u.normalizedEmail) byEmail.set(u.normalizedEmail, u);
-      if (u.phoneNumberHash && u.phoneVerifiedAt) byPhoneHash.set(u.phoneNumberHash, u);
+      if (u.phoneNumberHash && u.phoneVerifiedAt && u.privacyPreference?.discoverableByPhone) byPhoneHash.set(u.phoneNumberHash, u);
     }
 
     const matches: Array<{
@@ -766,6 +768,7 @@ export class SocialService {
         status: UserStatus.ACTIVE,
         isActive: true,
         phoneVerifiedAt: { not: null },
+        privacyPreference: { is: { discoverableByPhone: true } },
         phoneNumberHash: { in: Array.from(uniqueHashes) },
       },
       select: {
