@@ -170,6 +170,34 @@ export class ChatController {
     return this.chat.sync(user.userId, deviceId, q);
   }
 
+  @Post('conversations/:id/typing')
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Signal that the caller started/stopped typing (ephemeral TTL)' })
+  setTyping(
+    @CurrentUser() user: AuthenticatedPrincipal,
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() body: { isTyping?: boolean } | undefined,
+  ) {
+    return this.chat.setTyping(user.userId, id, body?.isTyping !== false);
+  }
+
+  @Get('conversations/:id/typing')
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Long-poll other participants currently typing in this conversation' })
+  getTyping(
+    @CurrentUser() user: AuthenticatedPrincipal,
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Query('since') since?: string,
+    @Query('waitMs') waitMs?: string,
+  ) {
+    return this.chat.getTyping(
+      user.userId,
+      id,
+      since !== undefined ? Number(since) : undefined,
+      waitMs !== undefined ? Number(waitMs) : undefined,
+    );
+  }
+
   @Post('conversations/:id/read')
   @Throttle({ default: { limit: 120, ttl: 60_000 } })
   @ApiOperation({ summary: 'Mark messages up to seq as read (shows blue ticks to others)' })

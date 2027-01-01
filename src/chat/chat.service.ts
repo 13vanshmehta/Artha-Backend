@@ -16,6 +16,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { SocialService } from '../social/social.service';
 import { ChatSignal } from './chat-signal';
+import { deleteChatMediaObjects, s3ConfigFromEnv } from './s3-presign';
 import {
   ChatHistoryQueryDto,
   ChatSyncQueryDto,
@@ -793,6 +794,124 @@ export class ChatService {
     };
   }
 
+  private readonly typingState = new Map<
+    string,
+    {
+      version: number;
+      users: Map<string, { expiresAt: number; timer: ReturnType<typeof setTimeout> }>;
+      waiters: Set<() => void>;
+    }
+  >();
+  private readonly TYPING_TTL_MS = 4_500;
+
+  private getOrCreateTypingRoom(conversationId: string) {
+    let room = this.typingState.get(conversationId);
+    if (!room) {
+      room = { version: 0, users: new Map(), waiters: new Set() };
+      this.typingState.set(conversationId, room);
+    }
+    return room;
+  }
+
+  private notifyTypingRoom(conversationId: string) {
+    const room = this.typingState.get(conversationId);
+    if (!room) return;
+    room.version += 1;
+    const waiters = [...room.waiters];
+    room.waiters.clear();
+    for (const wake of waiters) wake();
+  }
+
+  private activeTypers(conversationId: string, excludeUserId: string) {
+    const room = this.typingState.get(conversationId);
+    if (!room) return { typingUserIds: [] as string[], version: 0 };
+    const now = Date.now();
+    const ids: string[] = [];
+    for (const [uid, entry] of room.users.entries()) {
+      if (entry.expiresAt <= now) {
+        clearTimeout(entry.timer);
+        room.users.delete(uid);
+      } else if (uid !== excludeUserId) {
+        ids.push(uid);
+      }
+    }
+    return { typingUserIds: ids, version: room.version };
+  }
+
+  async setTyping(
+    userId: string,
+    conversationId: string,
+    isTyping = true,
+  ): Promise<{ ok: true }> {
+    await this.access(userId, conversationId);
+    const room = this.getOrCreateTypingRoom(conversationId);
+    const prev = room.users.get(userId);
+
+    if (!isTyping) {
+      if (prev) {
+        clearTimeout(prev.timer);
+        room.users.delete(userId);
+        this.notifyTypingRoom(conversationId);
+      }
+      return { ok: true };
+    }
+
+    const wasTyping = Boolean(prev);
+    if (prev) clearTimeout(prev.timer);
+    const timer = setTimeout(() => {
+      const current = this.typingState.get(conversationId);
+      if (!current) return;
+      const entry = current.users.get(userId);
+      if (entry && entry.expiresAt <= Date.now()) {
+        current.users.delete(userId);
+        this.notifyTypingRoom(conversationId);
+      }
+    }, this.TYPING_TTL_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    room.users.set(userId, { expiresAt: Date.now() + this.TYPING_TTL_MS, timer });
+    // Notify immediately when user starts typing (no delay on heartbeats).
+    if (!wasTyping) this.notifyTypingRoom(conversationId);
+    return { ok: true };
+  }
+
+  async getTyping(
+    userId: string,
+    conversationId: string,
+    since?: number,
+    waitMs?: number,
+  ): Promise<{ typingUserIds: string[]; version: number }> {
+    await this.access(userId, conversationId);
+    const initial = this.activeTypers(conversationId, userId);
+    const clampedWait = Math.min(Math.max(Number(waitMs) || 0, 0), 15_000);
+
+    if (
+      clampedWait <= 0 ||
+      since === undefined ||
+      Number.isNaN(since) ||
+      initial.version !== since
+    ) {
+      return initial;
+    }
+
+    const room = this.getOrCreateTypingRoom(conversationId);
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timeout);
+        room.waiters.delete(finish);
+        resolve();
+      };
+      const timeout = setTimeout(finish, clampedWait);
+      if (typeof timeout.unref === 'function') timeout.unref();
+      room.waiters.add(finish);
+    });
+
+    return this.activeTypers(conversationId, userId);
+  }
+
   async markRead(userId: string, conversationId: string, seqRaw: string) {
     const acc = await this.access(userId, conversationId);
     let seq = BigInt(seqRaw);
@@ -833,6 +952,7 @@ export class ChatService {
       });
     }
     const acc = await this.access(userId, m.conversationId);
+    let removedMedia: { id: string; storage: string; chunkCount: number } | null = null;
     const g = await this.prisma.$transaction(async (tx) => {
       await tx.chatMessage.update({
         where: { id: m.id },
@@ -840,6 +960,10 @@ export class ChatService {
       });
       await tx.chatMessageKey.deleteMany({ where: { messageId: m.id } });
       if (m.mediaId) {
+        removedMedia = await tx.chatMedia.findUnique({
+          where: { id: m.mediaId },
+          select: { id: true, storage: true, chunkCount: true },
+        });
         await tx.chatMedia.deleteMany({ where: { id: m.mediaId } });
       }
       return this.emitEvent(m.conversationId, ChatEventKind.MESSAGE_DELETED, userId, {
@@ -849,6 +973,12 @@ export class ChatService {
       });
     });
     await this.signal.raise(acc.memberIds, g);
+    // After the commit: free the encrypted file in object storage (best effort).
+    const media = removedMedia as { id: string; storage: string; chunkCount: number } | null;
+    const s3 = s3ConfigFromEnv();
+    if (media && media.storage === 's3' && s3) {
+      await deleteChatMediaObjects(s3, media.id, media.chunkCount);
+    }
     return { deleted: true };
   }
 

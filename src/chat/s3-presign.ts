@@ -14,6 +14,8 @@ export interface S3Config {
 }
 
 export function s3ConfigFromEnv(env = process.env): S3Config | null {
+  // Tests read .env.local too; never let them write into the real bucket.
+  if (env.NODE_ENV === 'test' && env.CHAT_S3_ALLOW_IN_TEST !== 'true') return null;
   const endpoint = env.CHAT_S3_ENDPOINT?.trim();
   const bucket = env.CHAT_S3_BUCKET?.trim();
   const accessKeyId = env.CHAT_S3_ACCESS_KEY_ID?.trim();
@@ -40,7 +42,7 @@ const hmac = (key: Buffer | string, s: string) =>
 
 export function presignS3Url(
   cfg: S3Config,
-  method: 'GET' | 'PUT',
+  method: 'GET' | 'PUT' | 'DELETE',
   key: string,
   expiresSeconds: number,
   now = new Date(),
@@ -88,4 +90,32 @@ export function presignS3Url(
     .update(stringToSign)
     .digest('hex');
   return `${url.protocol}//${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+/** Object key of one encrypted chunk of a chat attachment. */
+export function chatMediaObjectKey(mediaId: string, index: number): string {
+  return `chat/${mediaId}/${index}`;
+}
+
+/**
+ * Best-effort removal of an attachment's chunks from object storage, so
+ * deleted or abandoned media stops using space. Never throws; returns how
+ * many chunks could not be deleted (a retry later is harmless).
+ */
+export async function deleteChatMediaObjects(
+  cfg: S3Config,
+  mediaId: string,
+  chunkCount: number,
+): Promise<number> {
+  const results = await Promise.allSettled(
+    Array.from({ length: chunkCount }, async (_, i) => {
+      const res = await fetch(
+        presignS3Url(cfg, 'DELETE', chatMediaObjectKey(mediaId, i), 300),
+        { method: 'DELETE' },
+      );
+      // 404 means it is already gone, which is what we want.
+      if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+    }),
+  );
+  return results.filter((r) => r.status === 'rejected').length;
 }

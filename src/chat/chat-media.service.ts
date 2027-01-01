@@ -10,7 +10,13 @@ import { ChatMediaStatus, ChatMessageKind } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ChatService } from './chat.service';
 import { CreateChatMediaDto } from './chat.dto';
-import { presignS3Url, s3ConfigFromEnv, S3Config } from './s3-presign';
+import {
+  chatMediaObjectKey as objectKey,
+  deleteChatMediaObjects,
+  presignS3Url,
+  s3ConfigFromEnv,
+  S3Config,
+} from './s3-presign';
 
 /** Plaintext bytes per chunk; each encrypted chunk is 16 bytes larger (MAC). */
 export const CHAT_MEDIA_CHUNK_SIZE = 768 * 1024;
@@ -229,20 +235,24 @@ export class ChatMediaService {
           status: ChatMediaStatus.PENDING,
           createdAt: { lt: new Date(Date.now() - PENDING_TTL_MS) },
         },
-        select: { id: true },
+        select: { id: true, storage: true, chunkCount: true },
         take: 20,
       });
       if (stale.length) {
         await this.prisma.chatMedia.deleteMany({
           where: { id: { in: stale.map((m) => m.id) } },
         });
+        if (this.s3) {
+          const s3 = this.s3;
+          await Promise.all(
+            stale
+              .filter((m) => m.storage === 's3')
+              .map((m) => deleteChatMediaObjects(s3, m.id, m.chunkCount)),
+          );
+        }
       }
     } catch (err) {
       this.logger.warn(`chat media sweep failed: ${(err as Error).message}`);
     }
   }
-}
-
-function objectKey(mediaId: string, index: number) {
-  return `chat/${mediaId}/${index}`;
 }
