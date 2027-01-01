@@ -83,11 +83,17 @@ export function configureArthaApp(app: INestApplication): void {
       return callback(null, false);
     },
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+    // Every header the app sends must be listed, or the browser (the PWA)
+    // blocks the request before it is made. Native apps are not affected.
     allowedHeaders: [
       'Content-Type',
       'Authorization',
       'Accept',
       'X-Correlation-Id',
+      'X-Artha-Client',
+      'X-Artha-App-Key',
+      'X-Chat-Device',
+      'Idempotency-Key',
     ],
     exposedHeaders: ['X-Correlation-Id'],
     // Auth is a Bearer token, never a cookie, so credentialed CORS is not needed.
