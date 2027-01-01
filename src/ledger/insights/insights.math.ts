@@ -67,7 +67,14 @@ const MONTH_LONG = [
 export interface RawInsightsTx {
   id: string;
   userId: string;
-  type: 'INCOME' | 'EXPENSE' | 'TRANSFER' | 'REFUND' | 'ADJUSTMENT';
+  type:
+    | 'INCOME'
+    | 'EXPENSE'
+    | 'TRANSFER'
+    | 'REFUND'
+    | 'ADJUSTMENT'
+    | 'REIMBURSEMENT'
+    | 'CASHBACK';
   amountMinor: bigint;
   currency: string;
   occurredAt: Date;
@@ -95,7 +102,7 @@ export interface RawInsightsTx {
   relatedCategoryColor?: string | null;
   relatedCategoryIcon?: string | null;
   /** PersonalExpenseLink metadata when mirrored from Groups/Direct */
-  linkRole?: 'OUTFLOW_PAID' | 'PERSONAL_SHARE' | 'SETTLEMENT_PAID' | 'SETTLEMENT_RECEIVED' | null;
+  linkRole?: 'OUTFLOW_PAID' | 'PERSONAL_SHARE' | 'SETTLEMENT_PAID' | 'SETTLEMENT_RECEIVED' | 'MONEY_RECEIVED' | null;
   sharedExpenseId?: string | null;
   /** User's exact own allocated share in paise when linked to a SharedExpense */
   sharedOwnShareMinor?: bigint | null;
@@ -448,7 +455,7 @@ export function projectEvents(
       categoryIcon = row.categoryIcon;
       categoryKind = 'CATEGORY';
     } else if (
-      row.type === 'REFUND' &&
+      (row.type === 'REFUND' || row.type === 'REIMBURSEMENT') &&
       row.relatedCategoryId &&
       row.relatedCategoryName
     ) {
@@ -457,7 +464,7 @@ export function projectEvents(
       categoryColor = row.relatedCategoryColor ?? null;
       categoryIcon = row.relatedCategoryIcon ?? null;
       categoryKind = 'CATEGORY';
-    } else if (row.type === 'REFUND') {
+    } else if (row.type === 'REFUND' || row.type === 'REIMBURSEMENT') {
       categoryKey = 'uncategorized:refund';
       categoryLabel = 'Unlinked Refunds';
       categoryColor = '#10B981';
@@ -471,7 +478,11 @@ export function projectEvents(
     let accountKind: AccountBreakdownKind = 'UNASSIGNED';
     let accountArchived = false;
 
-    const useDest = row.type === 'INCOME' || row.type === 'REFUND';
+    const useDest =
+      row.type === 'INCOME' ||
+      row.type === 'REFUND' ||
+      row.type === 'REIMBURSEMENT' ||
+      row.type === 'CASHBACK';
     const accId = useDest ? row.destinationAccountId : row.sourceAccountId;
     const accName = useDest ? row.destinationAccountName : row.sourceAccountName;
     const accType = useDest ? row.destinationAccountType : row.sourceAccountType;
@@ -511,12 +522,13 @@ export function projectEvents(
       if (isSharedExpense) {
         originalTotalMinor = row.sharedOriginalTotalMinor ?? row.amountMinor;
       }
-    } else if (row.type === 'REFUND') {
+    } else if (row.type === 'REFUND' || row.type === 'REIMBURSEMENT') {
       const mag = row.amountMinor < 0n ? -row.amountMinor : row.amountMinor;
       if (mag <= 0n) continue;
       refundMinor = mag;
       refundCount = 1;
-    } else if (row.type === 'INCOME') {
+    } else if (row.type === 'INCOME' || row.type === 'CASHBACK') {
+      // Cashback and rewards are money earned, never spending.
       if (row.amountMinor <= 0n) continue;
       incomeMinor = row.amountMinor;
     } else if (row.type === 'TRANSFER') {

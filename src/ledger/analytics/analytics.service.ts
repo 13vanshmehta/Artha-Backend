@@ -51,7 +51,12 @@ const ACCOUNT_TYPE_ORDER: AccountType[] = [
 interface FlowTotals {
   income: bigint;
   expense: bigint;
+  /** Refunds plus reimbursements: everything that reduces net spending. */
   refunds: bigint;
+  /** The reimbursement part of `refunds`. */
+  reimbursements: bigint;
+  /** Rewards and cashback: money in that is neither income nor a refund. */
+  cashback: bigint;
   transfers: bigint;
   adjustmentIncrease: bigint;
   adjustmentDecrease: bigint;
@@ -61,10 +66,15 @@ interface FlowTotals {
 export interface TotalsView {
   incomeMinor: string;
   expenseMinor: string;
+  /** Refunds and reimbursements (everything that reduces net spending). */
   refundsMinor: string;
+  /** The reimbursement part of refundsMinor (friends settling up, work claims). */
+  reimbursementsMinor: string;
+  /** Cashback and rewards received. Not income, not a refund. */
+  cashbackMinor: string;
   /** expense − refunds */
   netSpendingMinor: string;
-  /** income + refunds − expense (transfers and adjustments excluded) */
+  /** income + refunds + cashback − expense (transfers and adjustments excluded) */
   netFlowMinor: string;
   /** Money moved between own accounts. Informational; not income or spending. */
   transferVolumeMinor: string;
@@ -101,6 +111,7 @@ export interface SeriesPoint {
   incomeMinor: string;
   expenseMinor: string;
   refundsMinor: string;
+  cashbackMinor: string;
   netSpendingMinor: string;
 }
 
@@ -109,6 +120,8 @@ function emptyTotals(): FlowTotals {
     income: 0n,
     expense: 0n,
     refunds: 0n,
+    reimbursements: 0n,
+    cashback: 0n,
     transfers: 0n,
     adjustmentIncrease: 0n,
     adjustmentDecrease: 0n,
@@ -121,8 +134,12 @@ function totalsView(t: FlowTotals): TotalsView {
     incomeMinor: minorToString(t.income),
     expenseMinor: minorToString(t.expense),
     refundsMinor: minorToString(t.refunds),
+    reimbursementsMinor: minorToString(t.reimbursements),
+    cashbackMinor: minorToString(t.cashback),
     netSpendingMinor: minorToString(t.expense - t.refunds),
-    netFlowMinor: minorToString(t.income + t.refunds - t.expense),
+    netFlowMinor: minorToString(
+      t.income + t.refunds + t.cashback - t.expense,
+    ),
     transferVolumeMinor: minorToString(t.transfers),
     adjustments: {
       increaseMinor: minorToString(t.adjustmentIncrease),
@@ -381,8 +398,8 @@ export class AnalyticsService {
             transactionCount: stats.count,
           }));
       })(),
-      recentTransactions: recentRows.map(
-        serializeTransaction,
+      recentTransactions: recentRows.map((row) =>
+        serializeTransaction(row),
       ) as TransactionView[],
       accounts: accounts as AccountView[],
       totalBalanceMinor: minorToString(totalBalance),
@@ -547,6 +564,13 @@ export class AnalyticsService {
         case TransactionType.REFUND:
           t.refunds += sum;
           break;
+        case TransactionType.REIMBURSEMENT:
+          t.refunds += sum;
+          t.reimbursements += sum;
+          break;
+        case TransactionType.CASHBACK:
+          t.cashback += sum;
+          break;
         case TransactionType.TRANSFER:
           t.transfers += sum;
           break;
@@ -574,7 +598,13 @@ export class AnalyticsService {
       by: ['categoryId', 'type'],
       where: {
         ...this.baseWhere(userId, currency, range),
-        type: { in: [TransactionType.EXPENSE, TransactionType.REFUND] },
+        type: {
+          in: [
+            TransactionType.EXPENSE,
+            TransactionType.REFUND,
+            TransactionType.REIMBURSEMENT,
+          ],
+        },
       },
       _sum: { amountMinor: true },
     });
@@ -584,7 +614,7 @@ export class AnalyticsService {
     for (const row of rows) {
       const sum = row._sum.amountMinor ?? 0n;
       if (!row.categoryId) {
-        if (row.type === TransactionType.REFUND) uncategorizedRefunds += sum;
+        if (row.type !== TransactionType.EXPENSE) uncategorizedRefunds += sum;
         continue;
       }
       const entry = perCategory.get(row.categoryId) ?? {
@@ -657,11 +687,14 @@ export class AnalyticsService {
          AND t."currency" = ${currency}
          AND t."occurredAt" >= ${range.startUtc.toISOString()}::timestamptz
          AND t."occurredAt" < ${range.endUtc.toISOString()}::timestamptz
-         AND t."type" IN ('INCOME', 'EXPENSE', 'REFUND')
+         AND t."type" IN ('INCOME', 'EXPENSE', 'REFUND', 'REIMBURSEMENT', 'CASHBACK')
        GROUP BY 1, 2`;
 
     const points = new Map(
-      buckets.map((b) => [b, { income: 0n, expense: 0n, refunds: 0n }]),
+      buckets.map((b) => [
+        b,
+        { income: 0n, expense: 0n, refunds: 0n, cashback: 0n },
+      ]),
     );
     for (const row of rows) {
       const point = points.get(row.bucket);
@@ -669,6 +702,7 @@ export class AnalyticsService {
       const total = BigInt(row.total);
       if (row.type === 'INCOME') point.income += total;
       else if (row.type === 'EXPENSE') point.expense += total;
+      else if (row.type === 'CASHBACK') point.cashback += total;
       else point.refunds += total;
     }
     return buckets.map((bucket) => {
@@ -678,6 +712,7 @@ export class AnalyticsService {
         incomeMinor: minorToString(p.income),
         expenseMinor: minorToString(p.expense),
         refundsMinor: minorToString(p.refunds),
+        cashbackMinor: minorToString(p.cashback),
         netSpendingMinor: minorToString(p.expense - p.refunds),
       };
     });

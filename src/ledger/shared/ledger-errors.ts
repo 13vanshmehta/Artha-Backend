@@ -163,7 +163,8 @@ export const LedgerErrors = {
   transactionHasRefunds: () =>
     new ConflictException({
       errorCode: 'TRANSACTION_HAS_REFUNDS',
-      message: 'Delete the refunds linked to this expense first.',
+      message:
+        'Delete the refunds, reimbursements or cashback linked to this expense first.',
     }),
   transactionDeleted: () =>
     new ConflictException({
@@ -171,6 +172,23 @@ export const LedgerErrors = {
       message: 'Restore this transaction before editing it.',
     }),
 
+  adjustmentsRetired: () =>
+    new UnprocessableEntityException({
+      errorCode: 'ADJUSTMENTS_RETIRED',
+      message:
+        'Balance adjustments are no longer supported. Record what actually happened instead (an expense, income, transfer, refund, reimbursement or cashback).',
+    }),
+  openingBalanceLocked: () =>
+    new ConflictException({
+      errorCode: 'OPENING_BALANCE_LOCKED',
+      message:
+        'The starting balance of an account can only be set once. Record a transaction to move money in or out of it.',
+    }),
+  invalidPayments: (message: string) =>
+    new UnprocessableEntityException({
+      errorCode: 'INVALID_PAYMENTS',
+      message,
+    }),
   refundBeforeExpense: (expenseOccurredAt: Date) =>
     new UnprocessableEntityException({
       errorCode: 'REFUND_BEFORE_EXPENSE',

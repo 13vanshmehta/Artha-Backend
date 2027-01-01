@@ -20,7 +20,6 @@ export const ENCRYPTED_MODEL_FIELDS: Record<string, ReadonlySet<string>> = {
   TelegramPhoneSession: new Set(['requestedPhone', 'verifiedPhone', 'pkceVerifier', 'providerSubject']),
   Account: new Set(['institution']),
   Transaction: new Set(['payee', 'note']),
-  ExpenseGroup: new Set(['description']),
   AuthSession: new Set(['ipAddress', 'userAgent']),
   SecurityEvent: new Set(['ipAddress', 'userAgent']),
 };

@@ -57,6 +57,7 @@ const TX_SELECT = {
   paymentMethod: true,
   payee: true,
   note: true,
+  source: true,
   relatedTransactionId: true,
   relatedTransaction: {
     select: {
@@ -383,6 +384,7 @@ export class InsightsService {
       paymentMethod: string | null;
       payee: string | null;
       note: string | null;
+      source?: string;
       relatedTransactionId: string | null;
       relatedTransaction: {
         id: string;
@@ -454,7 +456,10 @@ export class InsightsService {
     }
 
     return txRows.map((r) => {
-      const link = linkByTx.get(r.id);
+      // Rows the app recorded automatically from group activity are real cash
+      // movements (what you paid, what came back), already netted by their
+      // linked reimbursements. Treat them as ordinary personal entries.
+      const link = r.source === 'SYSTEM' ? undefined : linkByTx.get(r.id);
       const shared = link?.sharedExpenseId
         ? sharedMap.get(link.sharedExpenseId)
         : undefined;

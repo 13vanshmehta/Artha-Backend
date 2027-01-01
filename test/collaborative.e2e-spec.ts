@@ -237,12 +237,16 @@ describe('Release 2: Social, Groups, Collaborative Expenses, Balances & Settleme
     });
     expect(replayRes.status).toBe(400);
 
-    // 3. Add Charlie as a Guest with verified email
+    // 3. Add Charlie as a Guest with an email nobody on Artha has verified yet.
+    //    (An email already on Artha adds that person directly instead.)
+    const charlieNewEmail = `charlie-new-${randomUUID().slice(0, 8)}@${EMAIL_DOMAIN}`;
     const guestRes = await call(alice).post(`/groups/${groupId}/guests`, {
       displayName: 'Charlie Guest',
-      email: charlie.email,
+      email: charlieNewEmail,
+      phoneNumber: '+91 90000 00002',
     });
     expect(guestRes.status).toBe(201);
+    expect(data(guestRes).autoLinked).toBeFalsy();
     const guestId = data(guestRes).guest.id;
 
     // 4. Create Shared Expense: Alice pays ₹1,200 (120000 paise) split equally among Alice, Bob, Charlie(Guest)
@@ -308,6 +312,11 @@ describe('Release 2: Social, Groups, Collaborative Expenses, Balances & Settleme
     const badClaim = await call(bob).post(`/guests/${guestId}/claim`, {});
     expect(badClaim.status).toBe(403);
 
+    // Charlie verifies the email the guest was added with, then claims.
+    await prisma.user.update({
+      where: { id: charlie.id },
+      data: { email: charlieNewEmail, normalizedEmail: charlieNewEmail },
+    });
     const claimRes = await call(charlie).post(`/guests/${guestId}/claim`, {});
     expect(claimRes.status).toBe(201);
     expect(data(claimRes).claimed).toBe(true);

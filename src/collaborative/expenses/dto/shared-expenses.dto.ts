@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   AdditionalChargeAllocation,
   SharedExpenseContext,
+  SharedExpenseKind,
   SplitMethod,
 } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
@@ -21,6 +22,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { MyPaymentDto } from '../../pet/personal-sync.dto';
 import {
   IsNonNegativeMinorAmount,
   IsPositiveMinorAmount,
@@ -216,6 +218,18 @@ export class CreateSharedExpenseDto extends PreviewSplitDto {
   @IsEnum(SharedExpenseContext)
   context!: SharedExpenseContext;
 
+  @ApiPropertyOptional({
+    enum: SharedExpenseKind,
+    default: SharedExpenseKind.SPLIT,
+    description:
+      'SPLIT: a shared bill. PAID_FOR: one person paid a bill for the others (the payer owes nothing). ' +
+      'MONEY_GIVEN: one person handed money (cash/UPI) to the others, to be paid back. ' +
+      'PAID_FOR and MONEY_GIVEN need exactly one payer who is not among the participants. Fixed after creation.',
+  })
+  @IsOptional()
+  @IsEnum(SharedExpenseKind)
+  kind?: SharedExpenseKind;
+
   @ApiPropertyOptional({ description: 'Required when context is GROUP' })
   @IsOptional()
   @IsUUID()
@@ -266,6 +280,16 @@ export class CreateSharedExpenseDto extends PreviewSplitDto {
   @IsString()
   @MaxLength(120)
   idempotencyKey?: string;
+
+  @ApiPropertyOptional({
+    type: () => MyPaymentDto,
+    description:
+      'How YOU paid or received this, so it is recorded in your personal tracker (account, card/UPI, who you paid, a private note). Omit to use your tracker preferences; { "record": false } to skip.',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => MyPaymentDto)
+  myPayment?: MyPaymentDto;
 }
 
 export class UpdateSharedExpenseDto extends PreviewSplitDto {
@@ -305,6 +329,16 @@ export class UpdateSharedExpenseDto extends PreviewSplitDto {
   @IsInt()
   @Min(1)
   version?: number;
+
+  @ApiPropertyOptional({
+    type: () => MyPaymentDto,
+    description:
+      'How YOU paid or received this, so it is recorded in your personal tracker (account, card/UPI, who you paid, a private note). Omit to use your tracker preferences; { "record": false } to skip.',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => MyPaymentDto)
+  myPayment?: MyPaymentDto;
 }
 
 export class ListSharedExpensesQueryDto {

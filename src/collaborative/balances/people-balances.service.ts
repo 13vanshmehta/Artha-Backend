@@ -1,3 +1,4 @@
+import { PersonalSyncService } from '../pet/personal-sync.service';
 import {
   BadRequestException,
   ConflictException,
@@ -58,6 +59,7 @@ export class PeopleBalancesService {
     private readonly ledger: CollaborativeLedgerService,
     private readonly idempotency: IdempotencyService,
     private readonly social: SocialService,
+    private readonly personalSync: PersonalSyncService,
   ) {}
 
   private async collect(userId: string): Promise<Map<string, PersonAccumulator>> {
@@ -269,6 +271,12 @@ export class PeopleBalancesService {
   async settleWithPerson(userId: string, dto: SettleWithPersonDto) {
     const me = `u:${userId}`;
     const currency = normalizeCurrencyCode(dto.currency);
+    // Positive expected net: they owe you, so you are the one receiving cash.
+    const myPayment = await this.personalSync.preparePayment(
+      userId,
+      dto.myPayment,
+      dto.expectedNetMinor.startsWith('-') ? 'OUT' : 'IN',
+    );
     if (dto.counterpartyKey === me) {
       throw new BadRequestException({
         errorCode: 'SELF_SETTLEMENT_NOT_ALLOWED',
@@ -410,6 +418,13 @@ export class PeopleBalancesService {
               ? `Offset ${fmtMoney(leg.amount)} across groups`
               : `Recorded settlement of ${fmtMoney(leg.amount)}`,
             activityTargetUserId: counterpartyUserId,
+            cash: leg.cash
+              ? {
+                  payerUserId: fromKey.startsWith('u:') ? fromKey.slice(2) : null,
+                  recipientUserId: toKey.startsWith('u:') ? toKey.slice(2) : null,
+                  amountMinor: leg.amount,
+                }
+              : null,
           });
           booked.push({
             settlement: serializeSettlement(settlement),
@@ -449,6 +464,13 @@ export class PeopleBalancesService {
         };
       },
     });
+    for (const b of result.settlements) {
+      if (b.isOffset) continue;
+      await this.personalSync.syncSettlementSafely(b.settlement.id, {
+        userId,
+        payment: myPayment,
+      });
+    }
     return { ...result, replayed };
   }
 }

@@ -1,6 +1,6 @@
 import {ConfigService} from '@nestjs/config';
 import {ValidatedEnvConfig} from '../config/env.validation';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
@@ -28,6 +28,33 @@ import {
 import { GroupAuthorizationService } from './group-authorization.service';
 import { GuestReconciliationService } from './guest-reconciliation.service';
 import { phonesMatch } from '../common/phone/phone.utils';
+
+/** Join-code alphabet: no 0/O or 1/I, so codes survive being read aloud. */
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CODE_LENGTH = 8;
+const CODE_MAX_USES = 200;
+const CODE_TTL_DAYS = 30;
+
+function generateJoinCode(): string {
+  let out = '';
+  for (let i = 0; i < CODE_LENGTH; i++) {
+    out += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  }
+  return out;
+}
+
+/** "k7m2-qx9p" -> "K7M2QX9P"; null when it cannot be a join code. */
+export function normalizeJoinCode(raw: string): string | null {
+  const code = raw.replace(/[\s-]/g, '').toUpperCase();
+  return code.length === CODE_LENGTH && /^[A-HJ-NP-Z2-9]+$/.test(code)
+    ? code
+    : null;
+}
+
+/** "K7M2QX9P" -> "K7M2-QX9P" for display. */
+export function formatJoinCode(code: string): string {
+  return `${code.slice(0, 4)}-${code.slice(4)}`;
+}
 
 function hashToken(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
@@ -342,9 +369,120 @@ export class InvitationsService {
    * for guest-claim links, whose existing balances you would take over.
    * Never consumes a use, so the app can ask for consent before joining.
    */
+  /**
+   * The group's shareable join code: returns the live one, or makes one.
+   * Anyone allowed to invite may see it; it joins people as MEMBER only.
+   */
+  async getOrCreateJoinCode(userId: string, groupId: string) {
+    await this.assertCanInvite(userId, groupId);
+    const live = await this.prisma.groupInvitation.findFirst({
+      where: {
+        groupId,
+        shortCode: { not: null },
+        status: InvitationStatus.PENDING,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (live && live.useCount < live.maxUses) return this.joinCodeView(live);
+    return this.createJoinCode(userId, groupId);
+  }
+
+  /** Revokes the current join code and issues a new one. */
+  async rotateJoinCode(userId: string, groupId: string) {
+    await this.assertCanInvite(userId, groupId);
+    await this.prisma.groupInvitation.updateMany({
+      where: {
+        groupId,
+        shortCode: { not: null },
+        status: InvitationStatus.PENDING,
+      },
+      data: { status: InvitationStatus.REVOKED, respondedAt: new Date() },
+    });
+    return this.createJoinCode(userId, groupId);
+  }
+
+  private async createJoinCode(userId: string, groupId: string) {
+    const expiresAt = new Date(Date.now() + CODE_TTL_DAYS * 24 * 60 * 60 * 1000);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const code = generateJoinCode();
+      try {
+        const inv = await this.prisma.groupInvitation.create({
+          data: {
+            groupId,
+            inviterId: userId,
+            channel: InvitationChannel.LINK,
+            role: GroupRole.MEMBER,
+            // The code itself is the secret; hash it like a link token so the
+            // existing redeem path can find it either way.
+            tokenHash: hashToken(code),
+            shortCode: code,
+            status: InvitationStatus.PENDING,
+            maxUses: CODE_MAX_USES,
+            expiresAt,
+          },
+        });
+        return this.joinCodeView(inv);
+      } catch (err) {
+        if (
+          err instanceof Prisma.PrismaClientKnownRequestError &&
+          err.code === 'P2002'
+        ) {
+          continue; // collision: try another code
+        }
+        throw err;
+      }
+    }
+    throw new ConflictException({
+      errorCode: 'JOIN_CODE_UNAVAILABLE',
+      message: 'Could not create a join code. Please try again.',
+    });
+  }
+
+  private joinCodeView(inv: {
+    id: string;
+    shortCode: string | null;
+    expiresAt: Date;
+    useCount: number;
+    maxUses: number;
+  }) {
+    const code = inv.shortCode as string;
+    return {
+      invitationId: inv.id,
+      code: formatJoinCode(code),
+      rawCode: code,
+      expiresAt: inv.expiresAt.toISOString(),
+      usesLeft: Math.max(0, inv.maxUses - inv.useCount),
+    };
+  }
+
+  private async assertCanInvite(userId: string, groupId: string) {
+    const groupCtx = await this.authz.assertGroupMembership(
+      userId,
+      groupId,
+      GroupRole.MEMBER,
+    );
+    if (
+      !groupCtx.allowMemberInvites &&
+      groupCtx.membership.role === GroupRole.MEMBER
+    ) {
+      throw new ForbiddenException({
+        errorCode: 'INVITES_DISABLED_FOR_MEMBERS',
+        message: 'Only group admins or the owner can invite people.',
+      });
+    }
+    return groupCtx;
+  }
+
+  /** A link token or a typed join code, whichever `raw` is. */
+  private tokenHashFor(raw: string): string {
+    const code = normalizeJoinCode(raw.trim());
+    return hashToken(code ?? raw.trim());
+  }
+
   async previewInvitationToken(userId: string, rawToken: string) {
     const inv = await this.prisma.groupInvitation.findUnique({
-      where: { tokenHash: hashToken(rawToken.trim()) },
+      where: { tokenHash: this.tokenHashFor(rawToken) },
     });
     if (!inv) {
       throw new NotFoundException({
@@ -429,7 +567,7 @@ export class InvitationsService {
   }
 
   async redeemInvitationToken(userId: string, rawToken: string) {
-    const tokenHash = hashToken(rawToken.trim());
+    const tokenHash = this.tokenHashFor(rawToken);
     return this.prisma.$transaction(async (tx) => {
       const inv = await tx.groupInvitation.findUnique({
         where: { tokenHash },
@@ -704,7 +842,8 @@ export class InvitationsService {
               type: NotificationType.GROUP_MEMBER_ADDED,
               title: 'Added to group',
               body: `You were added to a group`,
-              groupId,
+              deepLink: `/groups/${groupId}`,
+              metadata: { groupId, actorId: userId },
             },
           });
         }
@@ -828,7 +967,7 @@ export class InvitationsService {
       // Method 3: Normalized phone number match when user has phoneNumber set
       if (
         !authorized &&
-        !guest.normalizedEmail && guest.phoneNumber &&
+        guest.phoneNumber &&
         user.phoneVerifiedAt && user.phoneNumber &&
         phonesMatch(guest.phoneNumber, user.phoneNumber)
       ) {

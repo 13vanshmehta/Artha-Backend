@@ -16,6 +16,7 @@ import {
   MaxLength,
   ValidateNested,
 } from 'class-validator';
+import { MyPaymentDto } from '../../pet/personal-sync.dto';
 import { IsPositiveMinorAmount, toMinorUnits } from '../../../common/money/money';
 import type { SmartSettleStrategy } from '../optimization-engine';
 
@@ -148,6 +149,16 @@ export class RecordSmartSettlePaymentDto {
   @IsString()
   @MaxLength(500)
   proofUrl?: string;
+
+  @ApiPropertyOptional({
+    type: () => MyPaymentDto,
+    description:
+      'How YOU paid or received this, so it is recorded in your personal tracker (account, card/UPI, who you paid, a private note). Omit to use your tracker preferences; { "record": false } to skip.',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => MyPaymentDto)
+  myPayment?: MyPaymentDto;
 }
 
 export class ConfirmSmartSettlePaymentDto {

@@ -1,3 +1,4 @@
+import { PersonalSyncService } from '../pet/personal-sync.service';
 import {
   BadRequestException,
   ForbiddenException,
@@ -73,6 +74,7 @@ export class SettlementsService {
     private readonly socialService: SocialService,
     private readonly ledger: CollaborativeLedgerService,
     private readonly idempotency: IdempotencyService,
+    private readonly personalSync: PersonalSyncService,
   ) {}
 
   /** Adds payer/recipient display names and the group name to serialized rows. */
@@ -132,6 +134,13 @@ export class SettlementsService {
       userId: dto.recipientUserId,
       guestIdentityId: dto.recipientGuestId,
     });
+
+    // The recorder's own side of the cash, checked before anything is written.
+    const actorSide =
+      payer.userId === userId ? 'OUT' : recipient.userId === userId ? 'IN' : null;
+    const myPayment = actorSide
+      ? await this.personalSync.preparePayment(userId, dto.myPayment, actorSide)
+      : undefined;
 
     if (payer.participantKey === recipient.participantKey) {
       throw new BadRequestException({
@@ -310,6 +319,14 @@ export class SettlementsService {
             settledAt,
             paymentMethod: dto.paymentMethod ?? PaymentMethod.UPI,
             notes: dto.notes?.trim() || null,
+            // A recorded settle-up is real money changing hands.
+            ...(payer.userId || recipient.userId
+              ? {
+                  cashPayerUserId: payer.userId,
+                  cashRecipientUserId: recipient.userId,
+                  cashAmountMinor: dto.amountMinor,
+                }
+              : {}),
             status: SettlementStatus.COMPLETED,
           },
         });
@@ -384,6 +401,11 @@ export class SettlementsService {
 
         return serializeSettlement(settlement);
       },
+    });
+
+    await this.personalSync.syncSettlementSafely(result.id, {
+      userId,
+      payment: myPayment,
     });
 
     const [named] = await this.withNames([result]);
@@ -522,7 +544,7 @@ export class SettlementsService {
         ? `group:${settlement.groupId}`
         : `direct:${settlement.directPairKey}`;
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.settlement.update({
         where: { id: settlementId },
         data: {
@@ -572,6 +594,8 @@ export class SettlementsService {
 
       return serializeSettlement(updated);
     });
+    await this.personalSync.syncSettlementSafely(settlementId);
+    return result;
   }
 
   async listGroupSettlements(

@@ -133,6 +133,28 @@ export class InvitationsController {
     );
   }
 
+  @Get('groups/:groupId/join-code')
+  @ApiOperation({
+    summary:
+      'The group\'s short join code (e.g. "K7M2-QX9P"), created on first request. Anyone who types it joins as a member.',
+  })
+  async getJoinCode(
+    @CurrentUser() user: AuthenticatedPrincipal,
+    @Param('groupId', new ParseUUIDPipe()) groupId: string,
+  ) {
+    return this.invitationsService.getOrCreateJoinCode(user.userId, groupId);
+  }
+
+  @Post('groups/:groupId/join-code/rotate')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Revoke the current join code and issue a new one' })
+  async rotateJoinCode(
+    @CurrentUser() user: AuthenticatedPrincipal,
+    @Param('groupId', new ParseUUIDPipe()) groupId: string,
+  ) {
+    return this.invitationsService.rotateJoinCode(user.userId, groupId);
+  }
+
   @Post('groups/:groupId/guests')
   @ApiOperation({ summary: 'Add a guest participant (without an account) to a group' })
   async createGuest(

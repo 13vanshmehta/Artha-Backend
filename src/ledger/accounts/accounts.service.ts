@@ -34,6 +34,12 @@ export interface AccountView {
   institution: string | null;
   currency: string;
   openingBalanceMinor: string;
+  /**
+   * true once the starting balance is fixed. It is set exactly once: at
+   * creation, or later for an account created without one (like the
+   * automatic Cash account). After that it never changes.
+   */
+  openingBalanceLocked: boolean;
   currentBalanceMinor: string;
   isDefault: boolean;
   isArchived: boolean;
@@ -144,6 +150,10 @@ export class AccountsService {
             data: { isDefault: false },
           });
         }
+        const opening =
+          dto.openingBalanceMinor ??
+          dto.initialBalanceMinor ??
+          dto.initialBalance;
         return tx.account.create({
           data: {
             userId,
@@ -151,11 +161,8 @@ export class AccountsService {
             type: dto.type,
             institution: dto.institution ?? null,
             currency: dto.currency ?? 'INR',
-            openingBalanceMinor:
-              dto.openingBalanceMinor ??
-              dto.initialBalanceMinor ??
-              dto.initialBalance ??
-              0n,
+            openingBalanceMinor: opening ?? 0n,
+            openingBalanceLockedAt: opening !== undefined ? new Date() : null,
             isDefault: makeDefault,
           },
         });
@@ -192,6 +199,15 @@ export class AccountsService {
     if (dto.isDefault === true && willBeArchived) {
       throw LedgerErrors.accountArchived();
     }
+    // The starting balance is set once. Re-sending the same value (clients
+    // send the whole form) is fine; changing a set one is not.
+    const settingOpening =
+      dto.openingBalanceMinor !== undefined &&
+      (current.openingBalanceLockedAt === null ||
+        dto.openingBalanceMinor !== current.openingBalanceMinor);
+    if (settingOpening && current.openingBalanceLockedAt !== null) {
+      throw LedgerErrors.openingBalanceLocked();
+    }
 
     try {
       await this.prisma.$transaction(async (tx) => {
@@ -201,6 +217,18 @@ export class AccountsService {
             data: { isDefault: false },
           });
         }
+        if (settingOpening) {
+          // Conditional on still being unset, so two racing requests cannot
+          // both set it.
+          const set = await tx.account.updateMany({
+            where: { id: current.id, openingBalanceLockedAt: null },
+            data: {
+              openingBalanceMinor: dto.openingBalanceMinor,
+              openingBalanceLockedAt: new Date(),
+            },
+          });
+          if (set.count === 0) throw LedgerErrors.openingBalanceLocked();
+        }
         await tx.account.update({
           where: { id: current.id },
           data: {
@@ -208,9 +236,6 @@ export class AccountsService {
             ...(dto.type !== undefined ? { type: dto.type } : {}),
             ...(dto.institution !== undefined
               ? { institution: dto.institution }
-              : {}),
-            ...(dto.openingBalanceMinor !== undefined
-              ? { openingBalanceMinor: dto.openingBalanceMinor }
               : {}),
             ...(dto.isDefault === true ? { isDefault: true } : {}),
             ...(dto.isArchived !== undefined
@@ -370,6 +395,7 @@ export class AccountsService {
       institution: account.institution,
       currency: account.currency,
       openingBalanceMinor: minorToString(account.openingBalanceMinor),
+      openingBalanceLocked: account.openingBalanceLockedAt !== null,
       currentBalanceMinor: minorToString(balance),
       isDefault: account.isDefault,
       isArchived: account.isArchived,

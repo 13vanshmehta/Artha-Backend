@@ -21,12 +21,6 @@ export class CreateGroupDto {
   @MaxLength(80)
   name!: string;
 
-  @ApiPropertyOptional({ example: 'Flat 402 shared expenses' })
-  @IsOptional()
-  @IsString()
-  @MaxLength(300)
-  description?: string;
-
   @ApiPropertyOptional({ enum: GroupCategory, default: GroupCategory.OTHER })
   @IsOptional()
   @IsEnum(GroupCategory)
@@ -40,6 +34,18 @@ export class CreateGroupDto {
     message: 'imageUrl must be an http(s) URL or a valid base64 image.',
   })
   imageUrl?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Wide cover image for the group page: an http(s) URL or a base64 data URI (jpeg/png/webp), up to ~1.3 MB.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1_800_000)
+  @Matches(/^(?:https?:\/\/.+|data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+)?$/i, {
+    message: 'bannerUrl must be an http(s) URL or a valid base64 image.',
+  })
+  bannerUrl?: string;
 
   @ApiPropertyOptional({ example: 'INR' })
   @IsOptional()
@@ -73,12 +79,6 @@ export class UpdateGroupDto {
   @MaxLength(80)
   name?: string;
 
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  @MaxLength(300)
-  description?: string | null;
-
   @ApiPropertyOptional({ enum: GroupCategory })
   @IsOptional()
   @IsEnum(GroupCategory)
@@ -92,6 +92,15 @@ export class UpdateGroupDto {
     message: 'imageUrl must be an http(s) URL or a valid base64 image.',
   })
   imageUrl?: string | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'null or "" removes the banner.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1_800_000)
+  @Matches(/^(?:https?:\/\/.+|data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+)?$/i, {
+    message: 'bannerUrl must be an http(s) URL or a valid base64 image.',
+  })
+  bannerUrl?: string | null;
 
   @ApiPropertyOptional()
   @IsOptional()

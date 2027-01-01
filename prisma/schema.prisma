@@ -34,7 +34,14 @@ enum TransactionType {
   EXPENSE
   TRANSFER
   REFUND
+  /// Legacy only: new adjustments are rejected (balances are only ever moved
+  /// by real transactions; an account's opening balance is set once).
   ADJUSTMENT
+  /// Rewards or cashback credited to you. Optionally tied to the expense that earned it.
+  CASHBACK
+  /// Money paid back for something you spent (friends settling a group bill,
+  /// an employer reimbursing a claim). Reduces net spending like a refund.
+  REIMBURSEMENT
 }
 
 enum AccountType {
@@ -83,33 +90,33 @@ enum EmailChallengePurpose {
 }
 
 model User {
-  id                 String     @id @default(uuid()) @db.Uuid
-  displayName        String
-  username           String?    @db.VarChar(30)
-  normalizedUsername String?    @unique @db.VarChar(30)
-  bio                String?    @db.Text
-  usernameUpdatedAt  DateTime?  @db.Timestamptz(3)
-  email              String
-  normalizedEmail    String     @unique
+  id                      String                   @id @default(uuid()) @db.Uuid
+  displayName             String
+  username                String?                  @db.VarChar(30)
+  normalizedUsername      String?                  @unique @db.VarChar(30)
+  bio                     String?                  @db.Text
+  usernameUpdatedAt       DateTime?                @db.Timestamptz(3)
+  email                   String
+  normalizedEmail         String                   @unique
   phoneNumber             String?
   /// Keyed HMAC-SHA256 of the normalized E.164 phone number for @unique ownership and indexed matching alongside encrypted phoneNumber.
   phoneNumberHash         String?                  @unique @db.Char(64)
   phoneVerifiedAt         DateTime?                @db.Timestamptz(3)
   phoneVerificationMethod PhoneVerificationMethod?
-  telegramSubjectHash String? @unique @db.Char(64)
-  telegramPhoneSessions TelegramPhoneSession[]
+  telegramSubjectHash     String?                  @unique @db.Char(64)
+  telegramPhoneSessions   TelegramPhoneSession[]
   /// UPI VPA (e.g. name@okhdfc). Shown only to people the user has a balance with, to pay them.
-  upiId              String?    @db.Text
+  upiId                   String?                  @db.Text
   /// IANA zone that defines "today", "this month", etc. for this user's data.
-  timezone           String     @default("Asia/Kolkata")
-  emailVerifiedAt    DateTime?
-  passwordHash       String?
-  avatarUrl          String?
-  isActive           Boolean    @default(true)
-  status             UserStatus @default(UNVERIFIED)
-  createdAt          DateTime   @default(now())
-  updatedAt          DateTime   @updatedAt
-  deletedAt          DateTime?
+  timezone                String                   @default("Asia/Kolkata")
+  emailVerifiedAt         DateTime?
+  passwordHash            String?
+  avatarUrl               String?
+  isActive                Boolean                  @default(true)
+  status                  UserStatus               @default(UNVERIFIED)
+  createdAt               DateTime                 @default(now())
+  updatedAt               DateTime                 @updatedAt
+  deletedAt               DateTime?
 
   identities                  AuthIdentity[]
   sessions                    AuthSession[]
@@ -132,14 +139,16 @@ model User {
   blocksReceived              UserBlock[]                  @relation("Blocked")
   notifications               Notification[]
   spendGoals                  SpendGoal[]
-  phoneVerificationRequests   PhoneVerificationRequest[] @relation("PhoneVerificationUser")
-  phoneVerificationsReviewed  PhoneVerificationRequest[] @relation("PhoneVerificationReviewer")
-  friendInvitationsSent       FriendInvitation[]         @relation("FriendInviter")
-  friendInvitationsAccepted   FriendInvitation[]         @relation("FriendAcceptor")
-  paymentRequestsAsCreditor   PaymentRequest[]           @relation("PaymentRequestCreditor")
-  paymentRequestsAsDebtor     PaymentRequest[]           @relation("PaymentRequestDebtor")
-  paymentRemindersSent        PaymentReminder[]          @relation("PaymentReminderSender")
-  paymentRemindersReceived    PaymentReminder[]          @relation("PaymentReminderRecipient")
+  personalSyncPreference      PersonalSyncPreference?
+  chatDevices                 ChatDevice[]
+  phoneVerificationRequests   PhoneVerificationRequest[]   @relation("PhoneVerificationUser")
+  phoneVerificationsReviewed  PhoneVerificationRequest[]   @relation("PhoneVerificationReviewer")
+  friendInvitationsSent       FriendInvitation[]           @relation("FriendInviter")
+  friendInvitationsAccepted   FriendInvitation[]           @relation("FriendAcceptor")
+  paymentRequestsAsCreditor   PaymentRequest[]             @relation("PaymentRequestCreditor")
+  paymentRequestsAsDebtor     PaymentRequest[]             @relation("PaymentRequestDebtor")
+  paymentRemindersSent        PaymentReminder[]            @relation("PaymentReminderSender")
+  paymentRemindersReceived    PaymentReminder[]            @relation("PaymentReminderRecipient")
 
   @@index([status])
   @@index([isActive])
@@ -184,16 +193,16 @@ model AuthIdentity {
 
 model AuthSession {
   telegramPhoneSessions TelegramPhoneSession[]
-  id                    String    @id @default(uuid()) @db.Uuid
-  userId                String    @db.Uuid
+  id                    String                 @id @default(uuid()) @db.Uuid
+  userId                String                 @db.Uuid
   deviceName            String
-  platform              String    @default("unknown")
+  platform              String                 @default("unknown")
   refreshTokenHash      String?
   ipAddress             String?
   userAgent             String?
   lastReauthenticatedAt DateTime?
-  createdAt             DateTime  @default(now())
-  lastUsedAt            DateTime  @default(now())
+  createdAt             DateTime               @default(now())
+  lastUsedAt            DateTime               @default(now())
   expiresAt             DateTime
   revokedAt             DateTime?
   revokeReason          String?
@@ -281,9 +290,10 @@ model SecurityEvent {
 model ExpenseGroup {
   id                     String        @id @default(uuid()) @db.Uuid
   name                   String        @db.VarChar(80)
-  description            String?       @db.Text
   category               GroupCategory @default(OTHER)
   imageUrl               String?       @db.Text
+  /// Wide cover image shown on the group page. Only served by the detail endpoint.
+  bannerUrl              String?       @db.Text
   currency               String        @default("INR") @db.Char(3)
   simplifyDebts          Boolean       @default(false)
   allowMemberInvites     Boolean       @default(true)
@@ -303,6 +313,7 @@ model ExpenseGroup {
   expenses          SharedExpense[]
   settlements       Settlement[]
   recurringExpenses RecurringExpense[]
+  conversation      Conversation?
 
   @@index([createdById])
   @@index([isArchived, deletedAt])
@@ -344,19 +355,23 @@ model ExpenseGroupMember {
 // ---------------------------------------------------------------------------
 
 model Account {
-  id                  String      @id @default(uuid()) @db.Uuid
-  userId              String      @db.Uuid
-  name                String      @db.VarChar(60)
-  type                AccountType
+  id                     String      @id @default(uuid()) @db.Uuid
+  userId                 String      @db.Uuid
+  name                   String      @db.VarChar(60)
+  type                   AccountType
   /// Bank or provider, e.g. "HDFC Bank" or "Amazon Pay". Display only.
-  institution         String?     @db.Text
-  currency            String      @default("INR") @db.Char(3)
+  institution            String?     @db.Text
+  currency               String      @default("INR") @db.Char(3)
   /// May be negative (e.g. a credit card that already carries a balance owed).
-  openingBalanceMinor BigInt      @default(0)
-  isDefault           Boolean     @default(false)
-  isArchived          Boolean     @default(false)
-  createdAt           DateTime    @default(now()) @db.Timestamptz(3)
-  updatedAt           DateTime    @updatedAt @db.Timestamptz(3)
+  openingBalanceMinor    BigInt      @default(0)
+  /// Set when the opening balance was fixed (at creation, or the one allowed
+  /// later set for an account created without one, like the default Cash
+  /// account). Once set, the opening balance never changes.
+  openingBalanceLockedAt DateTime?   @db.Timestamptz(3)
+  isDefault              Boolean     @default(false)
+  isArchived             Boolean     @default(false)
+  createdAt              DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime    @updatedAt @db.Timestamptz(3)
 
   user                 User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   outgoingTransactions Transaction[]       @relation("TransactionSourceAccount")
@@ -423,33 +438,40 @@ model Category {
 }
 
 model Transaction {
-  id                   String               @id @default(uuid()) @db.Uuid
-  userId               String               @db.Uuid
-  type                 TransactionType
-  amountMinor          BigInt
+  id                         String               @id @default(uuid()) @db.Uuid
+  userId                     String               @db.Uuid
+  type                       TransactionType
+  amountMinor                BigInt
   /// Copied from the account(s) at write time; never supplied by the client.
-  currency             String               @db.Char(3)
-  categoryId           String?              @db.Uuid
-  sourceAccountId      String?              @db.Uuid
-  destinationAccountId String?              @db.Uuid
+  currency                   String               @db.Char(3)
+  categoryId                 String?              @db.Uuid
+  sourceAccountId            String?              @db.Uuid
+  destinationAccountId       String?              @db.Uuid
   /// ADJUSTMENT only. INCREASE credits destinationAccountId, DECREASE debits sourceAccountId.
-  adjustmentDirection  AdjustmentDirection?
-  paymentMethod        PaymentMethod?
+  adjustmentDirection        AdjustmentDirection?
+  paymentMethod              PaymentMethod?
   /// Optional user-defined instrument on the paying/receiving account; when
   /// set, paymentMethod always equals its method.
-  paymentInstrumentId  String?              @db.Uuid
-  occurredAt           DateTime             @db.Timestamptz(3)
-  payee                String?              @db.Text
-  note                 String?              @db.Text
-  /// REFUND only: the EXPENSE being refunded.
-  relatedTransactionId String?              @db.Uuid
-  source               TransactionSource    @default(MANUAL)
-  clientTransactionId  String               @db.VarChar(64)
+  paymentInstrumentId        String?              @db.Uuid
+  occurredAt                 DateTime             @db.Timestamptz(3)
+  payee                      String?              @db.Text
+  note                       String?              @db.Text
+  /// REFUND (required), REIMBURSEMENT and CASHBACK (optional): the EXPENSE it relates to.
+  relatedTransactionId       String?              @db.Uuid
+  /// Rows recorded together as one entry (one purchase paid from several
+  /// accounts) share this id. Each row is still a complete single-account
+  /// transaction, so balances and reports need no special handling.
+  entryGroupId               String?              @db.Uuid
+  /// EXPENSE only: how much of it you expect to get back (a work claim, or
+  /// the part of a group bill others owe you).
+  expectedReimbursementMinor BigInt?
+  source                     TransactionSource    @default(MANUAL)
+  clientTransactionId        String               @db.VarChar(64)
   /// SHA-256 of the normalised create request, used to tell a retry from key reuse.
-  requestFingerprint   String               @db.Char(64)
-  createdAt            DateTime             @default(now()) @db.Timestamptz(3)
-  updatedAt            DateTime             @updatedAt @db.Timestamptz(3)
-  deletedAt            DateTime?            @db.Timestamptz(3)
+  requestFingerprint         String               @db.Char(64)
+  createdAt                  DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt                  DateTime             @updatedAt @db.Timestamptz(3)
+  deletedAt                  DateTime?            @db.Timestamptz(3)
 
   user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   // NoAction (checked at end of statement) rather than Restrict so that deleting
@@ -476,8 +498,9 @@ model Transaction {
   @@index([relatedTransactionId])
   /// Instrument filter and archive checks.
   @@index([paymentInstrumentId])
+  /// Loading all rows of a multi-payment entry.
+  @@index([entryGroupId])
 }
-
 
 // ---------------------------------------------------------------------------
 // Release 2: Social Identity, Mutual Connections, Groups & Collaborative Ledger
@@ -626,18 +649,29 @@ enum PersonalLinkRole {
   PERSONAL_SHARE
   SETTLEMENT_PAID
   SETTLEMENT_RECEIVED
+  /// Cash someone handed you (a MONEY_GIVEN shared expense), recorded as an inflow.
+  MONEY_RECEIVED
+}
+
+/// SPLIT: a bill shared between people. PAID_FOR: one person paid a bill for
+/// others (the payer owes nothing). MONEY_GIVEN: one person handed money to
+/// others (cash/UPI), to be paid back.
+enum SharedExpenseKind {
+  SPLIT
+  PAID_FOR
+  MONEY_GIVEN
 }
 
 model UserPrivacyPreference {
-  userId                   String                  @id @db.Uuid
-  discoverableByUsername   Boolean                 @default(true)
-  discoverableByDisplayName Boolean                @default(true)
-  discoverableByEmail      Boolean                 @default(false)
-  discoverableByPhone      Boolean                 @default(false)
-  connectionRequestPolicy  ConnectionRequestPolicy @default(EVERYONE)
-  allowDirectExpensesFrom  ConnectionPolicy        @default(CONNECTIONS_ONLY)
-  createdAt                DateTime                @default(now()) @db.Timestamptz(3)
-  updatedAt                DateTime                @updatedAt @db.Timestamptz(3)
+  userId                    String                  @id @db.Uuid
+  discoverableByUsername    Boolean                 @default(true)
+  discoverableByDisplayName Boolean                 @default(true)
+  discoverableByEmail       Boolean                 @default(false)
+  discoverableByPhone       Boolean                 @default(false)
+  connectionRequestPolicy   ConnectionRequestPolicy @default(EVERYONE)
+  allowDirectExpensesFrom   ConnectionPolicy        @default(CONNECTIONS_ONLY)
+  createdAt                 DateTime                @default(now()) @db.Timestamptz(3)
+  updatedAt                 DateTime                @updatedAt @db.Timestamptz(3)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
@@ -707,6 +741,10 @@ model GroupInvitation {
   channel                InvitationChannel @default(IN_APP)
   role                   GroupRole         @default(MEMBER)
   tokenHash              String?           @unique @db.Char(64)
+  /// Short human-typable join code (e.g. "K7M2QX9P") for the group's shareable
+  /// invite. Stored in the clear so admins can show it again; it only grants
+  /// joining this group and can be rotated.
+  shortCode              String?           @unique @db.VarChar(12)
   status                 InvitationStatus  @default(PENDING)
   maxUses                Int               @default(1)
   useCount               Int               @default(0)
@@ -737,6 +775,7 @@ model SharedExpense {
   expenseDate                DateTime                   @db.Timestamptz(3)
   categoryKey                String?                    @db.VarChar(64)
   splitMethod                SplitMethod
+  kind                       SharedExpenseKind          @default(SPLIT)
   additionalChargeAllocation AdditionalChargeAllocation @default(PROPORTIONAL)
   taxMinor                   BigInt                     @default(0)
   tipMinor                   BigInt                     @default(0)
@@ -857,30 +896,36 @@ model ExpenseComment {
 }
 
 model Settlement {
-  id               String               @id @default(uuid()) @db.Uuid
-  context          SharedExpenseContext
-  groupId          String?              @db.Uuid
-  directPairKey    String?              @db.VarChar(80)
-  payerUserId      String?              @db.Uuid
-  payerGuestId     String?              @db.Uuid
-  payerKey         String               @db.VarChar(40)
-  recipientUserId  String?              @db.Uuid
-  recipientGuestId String?              @db.Uuid
-  recipientKey     String               @db.VarChar(40)
-  createdById      String               @db.Uuid
-  amountMinor      BigInt
-  currency         String               @db.Char(3)
-  settledAt        DateTime             @db.Timestamptz(3)
-  paymentMethod    PaymentMethod        @default(OTHER)
-  notes            String?              @db.VarChar(500)
-  proofStorageKey  String?              @db.VarChar(500)
-  status           SettlementStatus     @default(COMPLETED)
-  reversedAt       DateTime?            @db.Timestamptz(3)
-  reversedById     String?              @db.Uuid
-  reversalReason   String?              @db.VarChar(300)
-  version          Int                  @default(1)
-  createdAt        DateTime             @default(now()) @db.Timestamptz(3)
-  updatedAt        DateTime             @updatedAt @db.Timestamptz(3)
+  id                  String               @id @default(uuid()) @db.Uuid
+  context             SharedExpenseContext
+  groupId             String?              @db.Uuid
+  directPairKey       String?              @db.VarChar(80)
+  payerUserId         String?              @db.Uuid
+  payerGuestId        String?              @db.Uuid
+  payerKey            String               @db.VarChar(40)
+  recipientUserId     String?              @db.Uuid
+  recipientGuestId    String?              @db.Uuid
+  recipientKey        String               @db.VarChar(40)
+  createdById         String               @db.Uuid
+  amountMinor         BigInt
+  currency            String               @db.Char(3)
+  settledAt           DateTime             @db.Timestamptz(3)
+  paymentMethod       PaymentMethod        @default(OTHER)
+  notes               String?              @db.VarChar(500)
+  proofStorageKey     String?              @db.VarChar(500)
+  /// The real money movement behind this booking, used to mirror it into the
+  /// personal trackers. All three are null for zero-cash bookings (cross-group
+  /// offsets, netting, debt transfers) and for rows created before this existed.
+  cashPayerUserId     String?              @db.Uuid
+  cashRecipientUserId String?              @db.Uuid
+  cashAmountMinor     BigInt?
+  status              SettlementStatus     @default(COMPLETED)
+  reversedAt          DateTime?            @db.Timestamptz(3)
+  reversedById        String?              @db.Uuid
+  reversalReason      String?              @db.VarChar(300)
+  version             Int                  @default(1)
+  createdAt           DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime             @updatedAt @db.Timestamptz(3)
 
   group ExpenseGroup? @relation(fields: [groupId], references: [id], onDelete: NoAction)
 
@@ -1022,7 +1067,7 @@ model PersonalExpenseLink {
 
   @@unique([userId, transactionId])
   @@unique([userId, sharedExpenseId, linkRole])
-  @@unique([userId, settlementId, linkRole])
+  @@index([userId, settlementId, linkRole])
   @@index([sharedExpenseId])
   @@index([settlementId])
 }
@@ -1041,7 +1086,6 @@ model IdempotencyRecord {
   @@unique([userId, operation, idempotencyKey])
   @@index([expiresAt])
 }
-
 
 // ---------------------------------------------------------------------------
 // Release 2: Explainable Debt Optimization & Smart Settle Engine
@@ -1081,28 +1125,28 @@ enum SmartSettleApprovalStatus {
 }
 
 model DebtOptimizationPlan {
-  id                 String                @id @default(uuid()) @db.Uuid
-  version            Int                   @default(1)
-  status             SmartSettlePlanStatus @default(PENDING_AUTHORIZATION)
-  scopeType          SmartSettleScopeType
-  scopeLabel         String                @db.VarChar(120)
-  groupIds           String[]              @db.Uuid
-  friendUserId       String?               @db.Uuid
-  currency           String                @db.Char(3)
-  algorithmVersion   String                @default("artha-opt-v1") @db.VarChar(32)
-  sourceRevisionHash String                @db.Char(64)
-  snapshotHash       String                @db.Char(64)
-  createdById        String                @db.Uuid
-  invalidationReason String?               @db.VarChar(300)
-  expiresAt          DateTime?             @db.Timestamptz(3)
-  snapshotPayload    Json
+  id                   String                @id @default(uuid()) @db.Uuid
+  version              Int                   @default(1)
+  status               SmartSettlePlanStatus @default(PENDING_AUTHORIZATION)
+  scopeType            SmartSettleScopeType
+  scopeLabel           String                @db.VarChar(120)
+  groupIds             String[]              @db.Uuid
+  friendUserId         String?               @db.Uuid
+  currency             String                @db.Char(3)
+  algorithmVersion     String                @default("artha-opt-v1") @db.VarChar(32)
+  sourceRevisionHash   String                @db.Char(64)
+  snapshotHash         String                @db.Char(64)
+  createdById          String                @db.Uuid
+  invalidationReason   String?               @db.VarChar(300)
+  expiresAt            DateTime?             @db.Timestamptz(3)
+  snapshotPayload      Json
   /// MIN_TRANSFERS (default) or DIRECT_ONLY.
   strategy             String                @default("MIN_TRANSFERS") @db.VarChar(20)
   /// When the zero-cash cross-group netting entries were booked.
   nettingAppliedAt     DateTime?             @db.Timestamptz(3)
   nettingSettlementIds String[]              @default([]) @db.Uuid
-  createdAt          DateTime              @default(now()) @db.Timestamptz(3)
-  updatedAt          DateTime              @updatedAt @db.Timestamptz(3)
+  createdAt            DateTime              @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime              @updatedAt @db.Timestamptz(3)
 
   instructions OptimizedPaymentInstruction[]
   approvals    SettlementPlanApproval[]
@@ -1272,25 +1316,25 @@ enum TelegramPhoneStatus {
 }
 
 model TelegramPhoneSession {
-  id String @id @default(uuid()) @db.Uuid
-  userId String @db.Uuid
-  authSessionId String @db.Uuid
-  requestedPhone String
-  phoneHash String @db.Char(64)
-  ipHash String @db.Char(64)
-  stateHash String @unique @db.Char(64)
-  nonceHash String @db.Char(64)
-  pkceVerifier String?
-  status TelegramPhoneStatus @default(PENDING)
-  verifiedPhone String?
+  id              String              @id @default(uuid()) @db.Uuid
+  userId          String              @db.Uuid
+  authSessionId   String              @db.Uuid
+  requestedPhone  String
+  phoneHash       String              @db.Char(64)
+  ipHash          String              @db.Char(64)
+  stateHash       String              @unique @db.Char(64)
+  nonceHash       String              @db.Char(64)
+  pkceVerifier    String?
+  status          TelegramPhoneStatus @default(PENDING)
+  verifiedPhone   String?
   providerSubject String?
-  failureReason String? @db.VarChar(48)
-  createdAt DateTime @default(now()) @db.Timestamptz(3)
-  expiresAt DateTime @db.Timestamptz(3)
-  verifiedAt DateTime? @db.Timestamptz(3)
-  consumedAt DateTime? @db.Timestamptz(3)
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-  authSession AuthSession @relation(fields: [authSessionId], references: [id], onDelete: Cascade)
+  failureReason   String?             @db.VarChar(48)
+  createdAt       DateTime            @default(now()) @db.Timestamptz(3)
+  expiresAt       DateTime            @db.Timestamptz(3)
+  verifiedAt      DateTime?           @db.Timestamptz(3)
+  consumedAt      DateTime?           @db.Timestamptz(3)
+  user            User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  authSession     AuthSession         @relation(fields: [authSessionId], references: [id], onDelete: Cascade)
 
   @@index([userId, createdAt])
   @@index([authSessionId])
@@ -1301,8 +1345,7 @@ model TelegramPhoneSession {
 
 /// Historical verification audit records only. New requests use TelegramPhoneSession.
 model PhoneVerificationRequest {
-  ipHash String? @db.Char(64)
-  @@index([ipHash, createdAt])
+  ipHash            String?                 @db.Char(64)
   id                String                  @id @default(uuid()) @db.Uuid
   userId            String                  @db.Uuid
   /// Encrypted at rest via field-encryption middleware (AES-256-GCM).
@@ -1324,6 +1367,7 @@ model PhoneVerificationRequest {
   user       User  @relation("PhoneVerificationUser", fields: [userId], references: [id], onDelete: Cascade)
   reviewedBy User? @relation("PhoneVerificationReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
 
+  @@index([ipHash, createdAt])
   @@index([userId, status])
   @@index([phoneNumberHash, status])
   @@index([status, expiresAt])
@@ -1353,9 +1397,9 @@ model FriendInvitation {
 }
 
 model PaymentRequest {
-  planId String? @db.Uuid
-  edgeId String? @db.VarChar(80)
-  paidReportedAt DateTime? @db.Timestamptz(3)
+  planId              String?              @db.Uuid
+  edgeId              String?              @db.VarChar(80)
+  paidReportedAt      DateTime?            @db.Timestamptz(3)
   id                  String               @id @default(uuid()) @db.Uuid
   creditorId          String               @db.Uuid
   debtorId            String               @db.Uuid
@@ -1405,4 +1449,212 @@ model PaymentReminder {
 
   @@index([paymentRequestId, initiatedAt(sort: Desc)])
   @@index([initiatedById, recipientId, status, confirmedByUserAt(sort: Desc)])
+}
+
+// ---------------------------------------------------------------------------
+// Connected money: group activity mirrored into each member's personal tracker
+// ---------------------------------------------------------------------------
+
+/// How a user wants group and friend activity recorded in their own tracker.
+/// With autoRecord on (the default), money they paid or received through a
+/// group is recorded for them automatically into defaultAccountId, or into
+/// their default account when that is null.
+model PersonalSyncPreference {
+  userId           String   @id @db.Uuid
+  autoRecord       Boolean  @default(true)
+  defaultAccountId String?  @db.Uuid
+  updatedAt        DateTime @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ---------------------------------------------------------------------------
+// Chat: end-to-end encrypted group and friend conversations
+//
+// The server stores ciphertext only. Each message body is sealed with a random
+// per-message key; that key is wrapped separately for every recipient device
+// (ChatMessageKey), which also makes ChatMessageKey each device's inbox.
+// ---------------------------------------------------------------------------
+
+enum ConversationKind {
+  GROUP
+  DIRECT
+}
+
+enum ChatMessageKind {
+  TEXT
+  IMAGE
+  VIDEO
+  AUDIO
+  FILE
+}
+
+enum ChatEventKind {
+  MESSAGE_DELETED
+  READ
+  MEMBERS_CHANGED
+}
+
+enum ChatMediaStatus {
+  PENDING
+  READY
+}
+
+model Conversation {
+  id            String           @id @default(uuid()) @db.Uuid
+  kind          ConversationKind
+  groupId       String?          @unique @db.Uuid
+  /// DIRECT only: the two user ids, sorted, joined by ":".
+  directPairKey String?          @unique @db.VarChar(80)
+  lastSeq       BigInt           @default(0)
+  lastMessageAt DateTime?        @db.Timestamptz(3)
+  createdAt     DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime         @updatedAt @db.Timestamptz(3)
+
+  group    ExpenseGroup?        @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  members  ConversationMember[]
+  messages ChatMessage[]
+  events   ChatEvent[]
+
+  @@index([lastMessageAt(sort: Desc)])
+}
+
+/// Per-user read state. Who may read or post is decided live from group
+/// membership or friendship; this row only remembers where the user is.
+model ConversationMember {
+  conversationId   String    @db.Uuid
+  userId           String    @db.Uuid
+  lastReadSeq      BigInt    @default(0)
+  /// Messages at or below this seq are hidden for this user ("clear chat").
+  clearedBeforeSeq BigInt    @default(0)
+  mutedUntil       DateTime? @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(3)
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@id([conversationId, userId])
+  @@index([userId])
+}
+
+/// One installed app (or browser) of a user, with its X25519 public key.
+model ChatDevice {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @db.Uuid
+  /// Base64 X25519 public key (32 bytes).
+  publicKey  String    @db.VarChar(64)
+  label      String    @db.VarChar(60)
+  platform   String    @db.VarChar(20)
+  createdAt  DateTime  @default(now()) @db.Timestamptz(3)
+  lastSeenAt DateTime  @default(now()) @db.Timestamptz(3)
+  revokedAt  DateTime? @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, publicKey])
+  @@index([userId, revokedAt])
+}
+
+model ChatMessage {
+  id              String          @id @default(uuid()) @db.Uuid
+  conversationId  String          @db.Uuid
+  /// Gapless per-conversation order.
+  seq             BigInt
+  /// Global order across all conversations (from chat_global_seq); the sync cursor.
+  globalSeq       BigInt          @unique
+  senderId        String          @db.Uuid
+  senderDeviceId  String          @db.Uuid
+  clientMessageId String          @db.VarChar(64)
+  kind            ChatMessageKind
+  /// Base64 secretbox ciphertext of the JSON body. Emptied on delete.
+  ciphertext      String          @db.Text
+  nonce           String          @db.VarChar(40)
+  replyToId       String?         @db.Uuid
+  mediaId         String?         @db.Uuid
+  deletedAt       DateTime?       @db.Timestamptz(3)
+  createdAt       DateTime        @default(now()) @db.Timestamptz(3)
+
+  conversation Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  keys         ChatMessageKey[]
+
+  @@unique([conversationId, seq])
+  @@unique([senderId, clientMessageId])
+  @@index([conversationId, globalSeq])
+}
+
+/// The message key, sealed for one device. Doubles as that device's inbox.
+model ChatMessageKey {
+  messageId  String @db.Uuid
+  deviceId   String @db.Uuid
+  globalSeq  BigInt
+  /// Base64 nacl.box of the 32-byte message key, from the sender device to this device.
+  wrappedKey String @db.VarChar(120)
+  nonce      String @db.VarChar(40)
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, deviceId])
+  @@index([deviceId, globalSeq])
+}
+
+/// Non-message changes that clients must learn about while syncing.
+model ChatEvent {
+  id             String        @id @default(uuid()) @db.Uuid
+  conversationId String        @db.Uuid
+  globalSeq      BigInt        @unique
+  kind           ChatEventKind
+  actorId        String        @db.Uuid
+  messageId      String?       @db.Uuid
+  seq            BigInt?
+  createdAt      DateTime      @default(now()) @db.Timestamptz(3)
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, globalSeq])
+}
+
+/// An encrypted attachment. The bytes are ciphertext; the key travels inside
+/// the (encrypted) message body, never to the server.
+model ChatMedia {
+  id             String          @id @default(uuid()) @db.Uuid
+  conversationId String          @db.Uuid
+  uploaderId     String          @db.Uuid
+  kind           ChatMessageKind
+  sizeBytes      Int
+  chunkCount     Int
+  /// "db" (chunks in ChatMediaChunk) or "s3" (object storage, key = id/index).
+  storage        String          @db.VarChar(8)
+  status         ChatMediaStatus @default(PENDING)
+  createdAt      DateTime        @default(now()) @db.Timestamptz(3)
+  completedAt    DateTime?       @db.Timestamptz(3)
+
+  chunks ChatMediaChunk[]
+
+  @@index([conversationId])
+  @@index([status, createdAt])
+}
+
+model ChatMediaChunk {
+  mediaId String @db.Uuid
+  index   Int
+  data    Bytes
+
+  media ChatMedia @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+
+  @@id([mediaId, index])
+}
+
+/// A user reporting a message. Because content is end-to-end encrypted, the
+/// reporter may attach the decrypted text they saw; the server cannot read it otherwise.
+model ChatReport {
+  id             String   @id @default(uuid()) @db.Uuid
+  reporterId     String   @db.Uuid
+  conversationId String   @db.Uuid
+  messageId      String   @db.Uuid
+  reason         String   @db.VarChar(40)
+  evidence       String?  @db.VarChar(4000)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([reporterId, messageId])
+  @@index([createdAt])
 }

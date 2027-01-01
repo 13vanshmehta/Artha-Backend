@@ -14,6 +14,8 @@ import { ExtrasService } from './extras/extras.service';
 import { CollaborativeLedgerService } from './ledger/collaborative-ledger.service';
 import { PetIntegrationController } from './pet/pet-integration.controller';
 import { PetIntegrationService } from './pet/pet-integration.service';
+import { PersonalSyncController } from './pet/personal-sync.controller';
+import { PersonalSyncService } from './pet/personal-sync.service';
 import { RecurringExpensesController } from './recurring/recurring-expenses.controller';
 import { RecurringExpensesService } from './recurring/recurring-expenses.service';
 import { SettlementsController } from './settlements/settlements.controller';
@@ -29,6 +31,7 @@ import { SmartSettleService } from './smart-settle/smart-settle.service';
     SettlementsController,
     ActivityNotificationsController,
     PetIntegrationController,
+    PersonalSyncController,
     RecurringExpensesController,
     ExtrasController,
     SmartSettleController,
@@ -41,6 +44,7 @@ import { SmartSettleService } from './smart-settle/smart-settle.service';
     SettlementsService,
     ActivityNotificationsService,
     PetIntegrationService,
+    PersonalSyncService,
     RecurringExpensesService,
     ExtrasService,
     SmartSettleService,
@@ -50,6 +54,7 @@ import { SmartSettleService } from './smart-settle/smart-settle.service';
     SharedExpensesService,
     BalancesService,
     SettlementsService,
+    PersonalSyncService,
   ],
 })
 export class CollaborativeModule {}

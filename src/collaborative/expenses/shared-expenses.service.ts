@@ -1,3 +1,4 @@
+import { PersonalSyncService } from '../pet/personal-sync.service';
 import {
   BadRequestException,
   ConflictException,
@@ -14,6 +15,7 @@ import {
   Prisma,
   SharedExpenseContext,
   UserStatus,
+  SharedExpenseKind,
 } from '@prisma/client';
 import { IdempotencyService } from '../../common/idempotency/idempotency.service';
 import { normalizeCurrencyCode } from '../../common/money/currency';
@@ -138,6 +140,48 @@ type FullExpenseRecord = Prisma.SharedExpenseGetPayload<{
   };
 }>;
 
+/**
+ * PAID_FOR / MONEY_GIVEN: exactly one payer, who owes nothing of it (the whole
+ * amount is owed by the others). SPLIT has no extra rule.
+ */
+export function assertKindShape(
+  kind: SharedExpenseKind,
+  calc: {
+    payers: Array<{ participantKey: string }>;
+    splits: Array<{ participantKey: string; owedAmountMinor: bigint }>;
+  },
+): void {
+  if (kind === SharedExpenseKind.SPLIT) return;
+  const label = kind === SharedExpenseKind.PAID_FOR ? 'A "paid for"' : 'A "money given"';
+  if (calc.payers.length !== 1) {
+    throw new BadRequestException({
+      errorCode: 'INVALID_PAID_FOR',
+      message: `${label} entry has exactly one person who paid.`,
+    });
+  }
+  const payerKey = calc.payers[0].participantKey;
+  const owing = calc.splits.filter((s) => s.owedAmountMinor > 0n);
+  if (owing.length === 0 || owing.some((s) => s.participantKey === payerKey)) {
+    throw new BadRequestException({
+      errorCode: 'INVALID_PAID_FOR',
+      message: `${label} entry is owed in full by the other people; the payer can't owe part of it.`,
+    });
+  }
+}
+
+/** Which way money moved for the actor, to check their account choice. */
+function actorDirection(
+  kind: SharedExpenseKind,
+  userId: string,
+  payers: Array<{ userId?: string | null; participantKey?: string }>,
+): 'OUT' | 'IN' {
+  if (kind !== SharedExpenseKind.MONEY_GIVEN) return 'OUT';
+  const paid = payers.some(
+    (p) => p.userId === userId || p.participantKey === `u:${userId}`,
+  );
+  return paid ? 'OUT' : 'IN';
+}
+
 export function serializeSharedExpense(e: FullExpenseRecord) {
   return {
     id: e.id,
@@ -153,6 +197,7 @@ export function serializeSharedExpense(e: FullExpenseRecord) {
     expenseDate: e.expenseDate.toISOString(),
     categoryKey: e.categoryKey,
     splitMethod: e.splitMethod,
+    kind: e.kind,
     additionalChargeAllocation: e.additionalChargeAllocation,
     taxMinor: minorToString(e.taxMinor),
     tipMinor: minorToString(e.tipMinor),
@@ -211,6 +256,7 @@ export class SharedExpensesService {
     private readonly socialService: SocialService,
     private readonly ledger: CollaborativeLedgerService,
     private readonly idempotency: IdempotencyService,
+    private readonly personalSync: PersonalSyncService,
   ) {}
 
   previewSplits(dto: PreviewSplitDto) {
@@ -460,6 +506,14 @@ export class SharedExpensesService {
     headerIdempotencyKey?: string,
   ) {
     const calc = calculateSplits(toSplitInput(dto));
+    const kind = dto.kind ?? SharedExpenseKind.SPLIT;
+    assertKindShape(kind, calc);
+    // Check the personal payment choice before anything is written.
+    const myPayment = await this.personalSync.preparePayment(
+      userId,
+      dto.myPayment,
+      actorDirection(kind, userId, calc.payers),
+    );
     const ctx = await this.validateParticipantsForContext({
       context: dto.context,
       actorId: userId,
@@ -498,6 +552,7 @@ export class SharedExpensesService {
             expenseDate,
             categoryKey: dto.categoryKey?.trim() || null,
             splitMethod: calc.splitMethod,
+            kind,
             additionalChargeAllocation: calc.additionalChargeAllocation,
             taxMinor: calc.taxMinor,
             tipMinor: calc.tipMinor,
@@ -607,6 +662,12 @@ export class SharedExpensesService {
 
         return serializeSharedExpense(created);
       },
+    });
+
+    // Mirror into each payer's personal tracker (idempotent, so replays are safe).
+    await this.personalSync.syncExpenseSafely(result.id, {
+      userId,
+      payment: myPayment,
     });
 
     const [named] = await this.withDisplayData([result]);
@@ -855,6 +916,12 @@ export class SharedExpensesService {
     }
 
     const calc = calculateSplits(toSplitInput(dto));
+    assertKindShape(existing.kind, calc);
+    const myPayment = await this.personalSync.preparePayment(
+      userId,
+      dto.myPayment,
+      actorDirection(existing.kind, userId, calc.payers),
+    );
     let counterpartyUserId: string | null = null;
     if (existing.context === SharedExpenseContext.DIRECT && existing.directPairKey) {
       const [a, b] = existing.directPairKey.split(':');
@@ -893,7 +960,7 @@ export class SharedExpensesService {
       }
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       // 1. Reverse old ledger impact
       await this.ledger.postEntriesTx(tx, {
         entryType: LedgerEntryType.EXPENSE_REVERSAL,
@@ -1022,6 +1089,11 @@ export class SharedExpensesService {
 
       return serializeSharedExpense(updated);
     });
+    await this.personalSync.syncExpenseSafely(expenseId, {
+      userId,
+      payment: myPayment,
+    });
+    return result;
   }
 
   async deleteExpense(userId: string, expenseId: string) {
@@ -1054,7 +1126,7 @@ export class SharedExpensesService {
       }
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       await this.ledger.postEntriesTx(tx, {
         entryType: LedgerEntryType.EXPENSE_REVERSAL,
         context: existing.context,
@@ -1100,6 +1172,8 @@ export class SharedExpensesService {
 
       return serializeSharedExpense(updated);
     });
+    await this.personalSync.syncExpenseSafely(expenseId);
+    return result;
   }
 
   async restoreExpense(userId: string, expenseId: string) {
@@ -1132,7 +1206,7 @@ export class SharedExpensesService {
       }
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       await this.ledger.postEntriesTx(tx, {
         entryType: LedgerEntryType.EXPENSE_POSTING,
         context: existing.context,
@@ -1178,6 +1252,8 @@ export class SharedExpensesService {
 
       return serializeSharedExpense(updated);
     });
+    await this.personalSync.syncExpenseSafely(expenseId);
+    return result;
   }
 
   async duplicateExpense(

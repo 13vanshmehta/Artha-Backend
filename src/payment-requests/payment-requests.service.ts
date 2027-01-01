@@ -460,9 +460,11 @@ export class PaymentRequestsService {
         await tx.notification.create({
           data: {
             userId: r.creditorId,
-            actorId: r.debtorId,
-            groupId: r.groupId ?? null,
-            expenseId: r.expenseId ?? null,
+            metadata: {
+              actorId: r.debtorId,
+              groupId: r.groupId ?? null,
+              expenseId: r.expenseId ?? null,
+            },
             type: 'PAYMENT_REMINDER',
             title: `Confirm payment (${formattedAmount})`,
             body: `${r.debtor?.displayName ?? 'A friend'} says they paid ${formattedAmount}. Tap to confirm or decline in Groups.`,
@@ -533,9 +535,11 @@ export class PaymentRequestsService {
         await tx.notification.create({
           data: {
             userId: r.debtorId,
-            actorId: r.creditorId,
-            groupId: r.groupId ?? null,
-            expenseId: r.expenseId ?? null,
+            metadata: {
+              actorId: r.creditorId,
+              groupId: r.groupId ?? null,
+              expenseId: r.expenseId ?? null,
+            },
             type: 'PAYMENT_REMINDER',
             title: 'Payment not received',
             body: `${r.creditor?.displayName ?? 'Recipient'} could not confirm your ${formattedAmount} payment. Please check and try again.`,

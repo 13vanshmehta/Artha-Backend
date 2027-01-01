@@ -34,6 +34,15 @@ export interface ContextSettlementParams {
   auditRef: string;
   activitySummary: string;
   activityTargetUserId?: string | null;
+  /**
+   * The real money movement this booking represents, for the personal
+   * trackers. Omit (or null) for zero-cash bookings such as offsets.
+   */
+  cash?: {
+    payerUserId: string | null;
+    recipientUserId: string | null;
+    amountMinor: bigint;
+  } | null;
 }
 
 /**
@@ -72,6 +81,13 @@ export async function postContextSettlementTx(
       paymentMethod: p.paymentMethod,
       notes: p.notes ? p.notes.slice(0, 500) : null,
       proofStorageKey: p.proofUrl?.trim() || null,
+      ...(p.cash && (p.cash.payerUserId || p.cash.recipientUserId)
+        ? {
+            cashPayerUserId: p.cash.payerUserId,
+            cashRecipientUserId: p.cash.recipientUserId,
+            cashAmountMinor: p.cash.amountMinor,
+          }
+        : {}),
       status: SettlementStatus.COMPLETED,
     },
   });

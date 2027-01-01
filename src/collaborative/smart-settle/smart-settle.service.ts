@@ -1,3 +1,4 @@
+import { PersonalSyncService } from '../pet/personal-sync.service';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
@@ -56,6 +57,7 @@ export class SmartSettleService {
     private readonly ledger: CollaborativeLedgerService,
     private readonly settlementsService: SettlementsService,
     private readonly idempotency: IdempotencyService,
+    private readonly personalSync: PersonalSyncService,
   ) {}
 
   private async resolveScopeAndObligations(
@@ -1068,6 +1070,16 @@ export class SmartSettleService {
 
     await this.assertExecutable(userId, plan);
 
+    const actorSide =
+      instruction.fromUserId === userId
+        ? 'OUT'
+        : instruction.toUserId === userId
+          ? 'IN'
+          : null;
+    const myPayment = actorSide
+      ? await this.personalSync.preparePayment(userId, dto.myPayment, actorSide)
+      : undefined;
+
     if (dto.amountMinor > instruction.remainingAmountMinor) {
       throw new BadRequestException({
         errorCode: 'PAYMENT_EXCEEDS_INSTRUCTION',
@@ -1159,6 +1171,19 @@ export class SmartSettleService {
           });
         }
 
+        // However the debt was routed across groups, the cash itself went
+        // from the instruction's payer to its recipient: mark it once.
+        if (primarySettlementId && (instruction.fromUserId || instruction.toUserId)) {
+          await tx.settlement.update({
+            where: { id: primarySettlementId },
+            data: {
+              cashPayerUserId: instruction.fromUserId,
+              cashRecipientUserId: instruction.toUserId,
+              cashAmountMinor: dto.amountMinor,
+            },
+          });
+        }
+
         const newRemaining = instruction.remainingAmountMinor - dto.amountMinor;
         await tx.optimizedPaymentInstruction.update({
           where: { id: instruction.id },
@@ -1192,6 +1217,11 @@ export class SmartSettleService {
 
         return primarySettlementId!;
       },
+    });
+
+    await this.personalSync.syncSettlementSafely(result, {
+      userId,
+      payment: myPayment,
     });
 
     const updatedPlan = await this.getPlan(userId, planId);

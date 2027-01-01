@@ -45,7 +45,7 @@ export class TransactionsController {
   @Throttle(WRITE_THROTTLE)
   @ApiOperation({
     summary:
-      'Record an INCOME, EXPENSE, TRANSFER, REFUND or ADJUSTMENT (idempotent)',
+      'Record an EXPENSE, INCOME, TRANSFER, REFUND, REIMBURSEMENT or CASHBACK (idempotent; ADJUSTMENT is retired)',
   })
   @ApiResponse({ status: 201, description: 'Created.' })
   @ApiResponse({

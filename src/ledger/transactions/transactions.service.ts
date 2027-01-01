@@ -1,11 +1,15 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   Account,
   PaymentMethod,
+  PersonalLinkRole,
   Prisma,
   Transaction,
+  TransactionSource,
   TransactionType,
 } from '@prisma/client';
+import { minorToString } from '../../common/money/money';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   addDays,
@@ -24,6 +28,7 @@ import {
   fingerprintDraft,
   inputFromStored,
   mergePatch,
+  MONEY_BACK_TYPES,
   PAYEE_REQUIRED,
   paymentAccountId,
   TransactionDraft,
@@ -37,8 +42,10 @@ import {
 } from './transaction-query';
 import {
   serializeTransaction,
+  SharedOriginRef,
   TRANSACTION_INCLUDE,
   TransactionView,
+  TransactionWithRelations,
 } from './transaction.serializer';
 import {
   CreateTransactionDto,
@@ -54,11 +61,53 @@ const EARLIEST_OCCURRED_AT = new Date('2000-01-01T00:00:00Z');
 const MAX_FUTURE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_PAGE_SIZE = 25;
 const RECENT_MAX_ITEMS = 300;
+/** Newest rows scanned for a text search (payee/note are encrypted at rest). */
+const SEARCH_SCAN_LIMIT = 5000;
 
 export interface CreateResult {
   transaction: TransactionView;
   /** true when this request was a retry of an already-recorded transaction. */
   replayed: boolean;
+  /** Multi-payment entries: every row of the entry (transaction is the first). */
+  entry?: TransactionView[];
+}
+
+/** Options for server-side callers (e.g. mirroring group activity). */
+export interface CreateOptions {
+  source?: TransactionSource;
+  /** Groups rows recorded together (e.g. one reimbursement split across expenses). */
+  entryGroupId?: string;
+}
+
+/** Fields that describe the purchase as a whole; edits apply to every row of an entry. */
+const ENTRY_SHARED_FIELDS = ['payee', 'note', 'categoryId', 'occurredAt'] as const;
+
+/**
+ * Splits `total` across `weights` in proportion, exactly (largest remainder),
+ * never giving a part more than its own weight.
+ */
+export function allocateProportionally(
+  total: bigint,
+  weights: bigint[],
+): bigint[] {
+  const sum = weights.reduce((a, b) => a + b, 0n);
+  if (sum <= 0n || total <= 0n) return weights.map(() => 0n);
+  const capped = total > sum ? sum : total;
+  const parts = weights.map((w) => (capped * w) / sum);
+  const remainders = weights.map((w, i) => ({
+    i,
+    r: (capped * w) % sum,
+  }));
+  let left = capped - parts.reduce((a, b) => a + b, 0n);
+  remainders.sort((a, b) => (a.r === b.r ? a.i - b.i : a.r > b.r ? -1 : 1));
+  for (const { i } of remainders) {
+    if (left <= 0n) break;
+    if (parts[i] < weights[i]) {
+      parts[i] += 1n;
+      left -= 1n;
+    }
+  }
+  return parts;
 }
 
 export interface TransactionPage {
@@ -98,9 +147,14 @@ function paymentAccountIdOf(t: Transaction): string | null {
   return t.type === TransactionType.EXPENSE ||
     t.type === TransactionType.TRANSFER
     ? t.sourceAccountId
-    : t.type === TransactionType.INCOME || t.type === TransactionType.REFUND
+    : t.type === TransactionType.INCOME || MONEY_BACK_TYPES.has(t.type)
       ? t.destinationAccountId
       : null;
+}
+
+/** Types whose money arrives in destinationAccountId. */
+function isInflow(type: TransactionType): boolean {
+  return type === TransactionType.INCOME || MONEY_BACK_TYPES.has(type);
 }
 
 function isClientIdConflict(err: unknown): boolean {
@@ -134,7 +188,14 @@ export class TransactionsService {
   async create(
     userId: string,
     dto: CreateTransactionDto,
+    options: CreateOptions = {},
   ): Promise<CreateResult> {
+    if (dto.type === TransactionType.ADJUSTMENT) {
+      throw LedgerErrors.adjustmentsRetired();
+    }
+    if (dto.payments !== undefined) {
+      return this.createEntry(userId, dto, options);
+    }
     const draft = buildDraft({
       type: dto.type,
       ...(await this.canonicalFields(userId, dto.type, dto)),
@@ -160,11 +221,18 @@ export class TransactionsService {
             currency: resolved.currency,
             clientTransactionId: dto.clientTransactionId,
             requestFingerprint: fingerprint,
+            ...(options.source ? { source: options.source } : {}),
+            ...(options.entryGroupId
+              ? { entryGroupId: options.entryGroupId }
+              : {}),
           },
           include: TRANSACTION_INCLUDE,
         });
       });
-      return { transaction: serializeTransaction(created), replayed: false };
+      return {
+        transaction: (await this.serializeMany(userId, [created]))[0],
+        replayed: false,
+      };
     } catch (err) {
       if (isClientIdConflict(err)) {
         const winner = await this.findByClientId(
@@ -175,6 +243,309 @@ export class TransactionsService {
       }
       throw err;
     }
+  }
+
+  /**
+   * One purchase paid from several accounts (or one income received into
+   * several). Each part becomes a complete single-account row, so balances,
+   * filters and reports keep working unchanged; the rows share entryGroupId
+   * and are edited, deleted and restored together.
+   */
+  private async createEntry(
+    userId: string,
+    dto: CreateTransactionDto,
+    options: CreateOptions,
+  ): Promise<CreateResult> {
+    const payments = dto.payments ?? [];
+    if (
+      dto.type !== TransactionType.EXPENSE &&
+      dto.type !== TransactionType.INCOME
+    ) {
+      throw LedgerErrors.invalidPayments(
+        'Only an expense or income can be split across accounts.',
+      );
+    }
+    if (
+      dto.sourceAccountId !== undefined ||
+      dto.destinationAccountId !== undefined ||
+      dto.accountId !== undefined ||
+      dto.paymentMethod !== undefined ||
+      dto.paymentInstrumentId !== undefined
+    ) {
+      throw LedgerErrors.invalidPayments(
+        'When paying from several accounts, put each account inside payments.',
+      );
+    }
+    if (dto.clientTransactionId.length > 60) {
+      throw LedgerErrors.invalidPayments(
+        'clientTransactionId must be at most 60 characters for a multi-payment entry.',
+      );
+    }
+    const total = payments.reduce((sum, p) => sum + p.amountMinor, 0n);
+    const stated =
+      dto.amountMinor ??
+      (dto.amount !== undefined
+        ? BigInt(Math.round(dto.amount * 100))
+        : undefined);
+    if (stated !== undefined && stated !== total) {
+      throw LedgerErrors.invalidPayments(
+        `The parts add up to ${minorToString(total)}, not ${minorToString(stated)}.`,
+      );
+    }
+    const seen = new Set<string>();
+    for (const p of payments) {
+      const key = `${p.accountId}:${p.paymentInstrumentId ?? p.paymentMethod ?? ''}`;
+      if (seen.has(key)) {
+        throw LedgerErrors.invalidPayments(
+          'The same account and payment method appear twice. Combine them into one part.',
+        );
+      }
+      seen.add(key);
+    }
+
+    const shared = await this.canonicalFields(userId, dto.type, {
+      ...dto,
+      amountMinor: total,
+      amount: undefined,
+    });
+    const isExpense = dto.type === TransactionType.EXPENSE;
+    const expectedParts =
+      isExpense && shared.expectedReimbursementMinor
+        ? allocateProportionally(
+            shared.expectedReimbursementMinor > total
+              ? total
+              : shared.expectedReimbursementMinor,
+            payments.map((p) => p.amountMinor),
+          )
+        : payments.map(() => 0n);
+    if (
+      isExpense &&
+      shared.expectedReimbursementMinor &&
+      shared.expectedReimbursementMinor > total
+    ) {
+      throw LedgerErrors.invalidShape(
+        'You cannot expect back more than you spent.',
+        {
+          fieldErrors: [
+            {
+              field: 'expectedReimbursementMinor',
+              message: 'You cannot expect back more than you spent.',
+            },
+          ],
+        },
+      );
+    }
+
+    const drafts = payments.map((p, i) =>
+      buildDraft({
+        type: dto.type,
+        ...shared,
+        amountMinor: p.amountMinor,
+        sourceAccountId: isExpense ? p.accountId : undefined,
+        destinationAccountId: isExpense ? undefined : p.accountId,
+        paymentMethod: p.paymentMethod ?? null,
+        paymentInstrumentId: p.paymentInstrumentId ?? null,
+        expectedReimbursementMinor:
+          expectedParts[i] > 0n ? expectedParts[i] : null,
+      }),
+    );
+    if (PAYEE_REQUIRED.has(dto.type) && !drafts[0].payee) {
+      throw LedgerErrors.payeeRequired(dto.type as 'EXPENSE' | 'INCOME');
+    }
+    const fingerprint = createHash('sha256')
+      .update(drafts.map(fingerprintDraft).join('|'))
+      .digest('hex');
+
+    const prior = await this.findByClientId(userId, dto.clientTransactionId);
+    if (prior) return this.replayEntry(userId, prior, fingerprint);
+
+    try {
+      const rows = await this.prisma.$transaction(async (tx) => {
+        const entryGroupId = randomUUID();
+        const created: TransactionWithRelations[] = [];
+        for (const [i, draft] of drafts.entries()) {
+          const resolved = await this.resolveReferences(
+            tx,
+            userId,
+            draft,
+            null,
+          );
+          created.push(
+            await tx.transaction.create({
+              data: {
+                userId,
+                ...draft,
+                categoryId: resolved.categoryId,
+                paymentMethod: resolved.paymentMethod,
+                paymentInstrumentId: resolved.paymentInstrumentId,
+                currency: resolved.currency,
+                clientTransactionId:
+                  i === 0
+                    ? dto.clientTransactionId
+                    : `${dto.clientTransactionId}-p${i + 1}`,
+                requestFingerprint: fingerprint,
+                entryGroupId,
+                ...(options.source ? { source: options.source } : {}),
+              },
+              include: TRANSACTION_INCLUDE,
+            }),
+          );
+        }
+        const currencies = new Set(created.map((r) => r.currency));
+        if (currencies.size !== 1) throw LedgerErrors.currencyMismatch();
+        return created;
+      });
+      const views = await this.serializeMany(userId, rows);
+      return { transaction: views[0], replayed: false, entry: views };
+    } catch (err) {
+      if (isClientIdConflict(err)) {
+        const winner = await this.findByClientId(
+          userId,
+          dto.clientTransactionId,
+        );
+        if (winner) return this.replayEntry(userId, winner, fingerprint);
+      }
+      throw err;
+    }
+  }
+
+  private async replayEntry(
+    userId: string,
+    first: TransactionWithRelations & { requestFingerprint: string },
+    fingerprint: string,
+  ): Promise<CreateResult> {
+    if (first.requestFingerprint !== fingerprint || !first.entryGroupId) {
+      throw LedgerErrors.idempotencyKeyReused();
+    }
+    const rows = await this.prisma.transaction.findMany({
+      where: { userId, entryGroupId: first.entryGroupId },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      include: TRANSACTION_INCLUDE,
+    });
+    const views = await this.serializeMany(userId, rows);
+    const head = views.find((v) => v.id === first.id) ?? views[0];
+    return { transaction: head, replayed: true, entry: views };
+  }
+
+  /**
+   * Serializes rows and, in one batched lookup, says which ones the app
+   * recorded from group or friend activity (and for what).
+   */
+  async serializeMany(
+    userId: string,
+    rows: TransactionWithRelations[],
+  ): Promise<TransactionView[]> {
+    if (rows.length === 0) return [];
+    const links = await this.prisma.personalExpenseLink.findMany({
+      where: { userId, transactionId: { in: rows.map((r) => r.id) } },
+    });
+    if (links.length === 0) return rows.map((r) => serializeTransaction(r));
+
+    const expenseIds = [
+      ...new Set(links.map((l) => l.sharedExpenseId).filter(Boolean)),
+    ] as string[];
+    const settlementIds = [
+      ...new Set(links.map((l) => l.settlementId).filter(Boolean)),
+    ] as string[];
+    const [expenses, settlements] = await Promise.all([
+      expenseIds.length
+        ? this.prisma.sharedExpense.findMany({
+            where: { id: { in: expenseIds } },
+            select: {
+              id: true,
+              title: true,
+              groupId: true,
+              directPairKey: true,
+              group: { select: { name: true } },
+              splits: {
+                where: { userId },
+                select: { owedAmountMinor: true },
+              },
+            },
+          })
+        : Promise.resolve([]),
+      settlementIds.length
+        ? this.prisma.settlement.findMany({
+            where: { id: { in: settlementIds } },
+            select: {
+              id: true,
+              groupId: true,
+              payerUserId: true,
+              recipientUserId: true,
+              cashPayerUserId: true,
+              cashRecipientUserId: true,
+              group: { select: { name: true } },
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+    const counterpartIds = new Set<string>();
+    for (const e of expenses) {
+      if (!e.groupId && e.directPairKey) {
+        for (const id of e.directPairKey.split(':')) {
+          if (id !== userId) counterpartIds.add(id);
+        }
+      }
+    }
+    for (const st of settlements) {
+      const payer = st.cashPayerUserId ?? st.payerUserId;
+      const recipient = st.cashRecipientUserId ?? st.recipientUserId;
+      const other = payer === userId ? recipient : payer;
+      if (other) counterpartIds.add(other);
+    }
+    const people = counterpartIds.size
+      ? await this.prisma.user.findMany({
+          where: { id: { in: [...counterpartIds] } },
+          select: { id: true, displayName: true },
+        })
+      : [];
+    const nameOf = new Map(people.map((p) => [p.id, p.displayName]));
+    const expenseById = new Map(expenses.map((e) => [e.id, e]));
+    const settlementById = new Map(settlements.map((st) => [st.id, st]));
+
+    const originOf = new Map<string, SharedOriginRef>();
+    for (const l of links) {
+      if (l.sharedExpenseId) {
+        const e = expenseById.get(l.sharedExpenseId);
+        const other = e?.directPairKey
+          ?.split(':')
+          .find((id) => id !== userId);
+        originOf.set(l.transactionId, {
+          kind: 'SHARED_EXPENSE',
+          role: l.linkRole,
+          sharedExpenseId: l.sharedExpenseId,
+          settlementId: null,
+          groupId: e?.groupId ?? null,
+          groupName: e?.group?.name ?? null,
+          counterpartyName: !e?.groupId && other ? (nameOf.get(other) ?? null) : null,
+          title: e?.title ?? null,
+          yourShareMinor: e
+            ? minorToString(
+                e.splits.reduce((sum, sp) => sum + sp.owedAmountMinor, 0n),
+              )
+            : null,
+        });
+      } else if (l.settlementId) {
+        const st = settlementById.get(l.settlementId);
+        const payer = st ? (st.cashPayerUserId ?? st.payerUserId) : null;
+        const recipient = st
+          ? (st.cashRecipientUserId ?? st.recipientUserId)
+          : null;
+        const other = payer === userId ? recipient : payer;
+        originOf.set(l.transactionId, {
+          kind: 'SETTLEMENT',
+          role: l.linkRole,
+          sharedExpenseId: null,
+          settlementId: l.settlementId,
+          groupId: st?.groupId ?? null,
+          groupName: st?.group?.name ?? null,
+          counterpartyName: other ? (nameOf.get(other) ?? null) : null,
+          title: null,
+          yourShareMinor: null,
+        });
+      }
+    }
+    return rows.map((r) => serializeTransaction(r, originOf.get(r.id) ?? null));
   }
 
   /**
@@ -231,9 +602,7 @@ export class TransactionsService {
     );
     const destinationAccountId = pick(
       dto.destinationAccountId,
-      type === TransactionType.INCOME || type === TransactionType.REFUND
-        ? dto.accountId
-        : undefined,
+      isInflow(type) ? dto.accountId : undefined,
     );
 
     return {
@@ -260,6 +629,7 @@ export class TransactionsService {
         dto.relatedTransactionId,
         dto.originalTransactionId,
       ),
+      expectedReimbursementMinor: dto.expectedReimbursementMinor,
     };
   }
 
@@ -284,13 +654,24 @@ export class TransactionsService {
 
   // ---------------------------------------------------------------- read
 
-  async get(userId: string, id: string): Promise<TransactionView> {
+  async get(
+    userId: string,
+    id: string,
+  ): Promise<TransactionView & { entryRows?: TransactionView[] }> {
     const t = await this.prisma.transaction.findFirst({
       where: { id, userId },
       include: TRANSACTION_INCLUDE,
     });
     if (!t) throw LedgerErrors.transactionNotFound();
-    return serializeTransaction(t);
+    if (!t.entryGroupId) return (await this.serializeMany(userId, [t]))[0];
+    const rows = await this.prisma.transaction.findMany({
+      where: { userId, entryGroupId: t.entryGroupId },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      include: TRANSACTION_INCLUDE,
+    });
+    const views = await this.serializeMany(userId, rows);
+    const head = views.find((v) => v.id === t.id)!;
+    return { ...head, entryRows: views };
   }
 
   async list(
@@ -354,12 +735,30 @@ export class TransactionsService {
       });
     }
     if (q.search) {
-      // Prisma parameterises this; it is always ANDed with userId below, so a
-      // search can never reach another user's rows.
-      const match = { contains: q.search, mode: 'insensitive' as const };
-      and.push({
-        OR: [{ payee: match }, { note: match }, { category: { name: match } }],
+      // payee and note are encrypted at rest (random IV), so SQL cannot match
+      // them. Narrow with every other filter in SQL, match the decrypted text
+      // here, then page over the matching ids. Bounded to the newest rows.
+      const needle = q.search.toLocaleLowerCase();
+      const candidates = await this.prisma.transaction.findMany({
+        where: { userId, deletedAt: null, AND: [...and] },
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+        take: SEARCH_SCAN_LIMIT,
+        select: {
+          id: true,
+          payee: true,
+          note: true,
+          category: { select: { name: true } },
+        },
       });
+      const ids = candidates
+        .filter((c) =>
+          [c.payee, c.note, c.category?.name].some(
+            (v) =>
+              typeof v === 'string' && v.toLocaleLowerCase().includes(needle),
+          ),
+        )
+        .map((c) => c.id);
+      and.push({ id: { in: ids } });
     }
     if (q.cursor) and.push(afterCursor(sort, decodeCursor(q.cursor, sort)));
 
@@ -374,7 +773,7 @@ export class TransactionsService {
     const page = hasMore ? rows.slice(0, limit) : rows;
     const last = page[page.length - 1];
     return {
-      items: page.map(serializeTransaction),
+      items: await this.serializeMany(userId, page),
       nextCursor: hasMore && last ? encodeCursor(sort, last) : null,
       hasMore,
     };
@@ -409,11 +808,13 @@ export class TransactionsService {
       items: [],
     }));
     const byDate = new Map(days.map((d) => [d.date, d]));
-    for (const row of rows.slice(0, RECENT_MAX_ITEMS)) {
+    const kept = rows.slice(0, RECENT_MAX_ITEMS);
+    const views = await this.serializeMany(userId, kept);
+    kept.forEach((row, i) => {
       byDate
         .get(formatLocalDate(localDateOf(row.occurredAt, timezone)))
-        ?.items.push(serializeTransaction(row));
-    }
+        ?.items.push(views[i]);
+    });
     return { timezone, days, truncated };
   }
 
@@ -439,8 +840,7 @@ export class TransactionsService {
             current.type === TransactionType.TRANSFER)) ||
         (patch.destinationAccountId !== undefined &&
           patch.destinationAccountId !== current.destinationAccountId &&
-          (current.type === TransactionType.INCOME ||
-            current.type === TransactionType.REFUND));
+          isInflow(current.type));
       if (
         payingAccountChanged &&
         patch.paymentMethod === undefined &&
@@ -469,7 +869,7 @@ export class TransactionsService {
       }
       const resolved = await this.resolveReferences(tx, userId, draft, current);
 
-      // An expense cannot move to after money was already refunded for it.
+      // An expense cannot move to after money already came back for it.
       if (
         current.type === TransactionType.EXPENSE &&
         draft.occurredAt > current.occurredAt
@@ -477,7 +877,7 @@ export class TransactionsService {
         const firstRefund = await tx.transaction.findFirst({
           where: {
             relatedTransactionId: current.id,
-            type: TransactionType.REFUND,
+            type: { in: [...MONEY_BACK_TYPES] },
             deletedAt: null,
           },
           orderBy: { occurredAt: 'asc' },
@@ -485,6 +885,40 @@ export class TransactionsService {
         });
         if (firstRefund && firstRefund.occurredAt < draft.occurredAt)
           throw LedgerErrors.refundBeforeExpense(draft.occurredAt);
+      }
+
+      // A multi-payment entry is one purchase: what it was, when, and its
+      // note stay the same on every part.
+      if (current.entryGroupId) {
+        const sharedChanges: Prisma.TransactionUpdateManyMutationInput = {};
+        for (const field of ENTRY_SHARED_FIELDS) {
+          if (patch[field] === undefined) continue;
+          if (field === 'categoryId') {
+            (sharedChanges as Record<string, unknown>).categoryId =
+              resolved.categoryId;
+          } else {
+            (sharedChanges as Record<string, unknown>)[field] = draft[field];
+          }
+        }
+        if (Object.keys(sharedChanges).length > 0) {
+          const { categoryId, ...rest } = sharedChanges as Record<
+            string,
+            unknown
+          >;
+          await tx.transaction.updateMany({
+            where: {
+              userId,
+              entryGroupId: current.entryGroupId,
+              id: { not: current.id },
+            },
+            data: {
+              ...rest,
+              ...(categoryId !== undefined
+                ? { categoryId: categoryId as string }
+                : {}),
+            },
+          });
+        }
       }
 
       // requestFingerprint is left as-is: it describes the original create
@@ -503,46 +937,66 @@ export class TransactionsService {
           payee: draft.payee,
           note: draft.note,
           relatedTransactionId: draft.relatedTransactionId,
+          expectedReimbursementMinor: draft.expectedReimbursementMinor,
           currency: resolved.currency,
         },
         include: TRANSACTION_INCLUDE,
       });
     });
-    return serializeTransaction(updated);
+    return (await this.serializeMany(userId, [updated]))[0];
   }
 
   // ---------------------------------------------------------------- delete / restore
 
-  /** Soft delete. Idempotent. An expense with live refunds must lose them first. */
+  /**
+   * Soft delete. Idempotent. An expense with live refunds must lose them
+   * first. Deleting one part of a multi-payment entry deletes the whole entry.
+   */
   async remove(userId: string, id: string): Promise<TransactionView> {
     const result = await this.prisma.$transaction(async (tx) => {
       await this.lockRow(tx, userId, id);
       const current = await this.findOwned(tx, userId, id);
       if (current.deletedAt) return current;
-      if (
-        current.type === TransactionType.EXPENSE &&
-        (await this.refundedAgainst(tx, current.id)) > 0n
-      ) {
-        throw LedgerErrors.transactionHasRefunds();
+      const rows = await this.entryRowsLocked(tx, userId, current);
+      const now = new Date();
+      for (const row of rows) {
+        if (row.deletedAt) continue;
+        if (
+          row.type === TransactionType.EXPENSE &&
+          (await this.refundedAgainst(tx, row.id)) > 0n
+        ) {
+          throw LedgerErrors.transactionHasRefunds();
+        }
+        await tx.transaction.update({
+          where: { id: row.id },
+          data: { deletedAt: now },
+        });
       }
-      return tx.transaction.update({
-        where: { id: current.id },
-        data: { deletedAt: new Date() },
-      });
+      return current;
     });
     return this.get(userId, result.id);
   }
 
-  /** Undo for delete. Idempotent. A refund needs its expense to be live. */
+  /** Every row of the entry `current` belongs to (just itself if none), locked. */
+  private async entryRowsLocked(
+    tx: Tx,
+    userId: string,
+    current: Transaction,
+  ): Promise<Transaction[]> {
+    if (!current.entryGroupId) return [current];
+    await tx.$queryRaw`SELECT 1 FROM "Transaction" WHERE "entryGroupId" = ${current.entryGroupId}::uuid AND "userId" = ${userId}::uuid ORDER BY "id" FOR UPDATE`;
+    return tx.transaction.findMany({
+      where: { userId, entryGroupId: current.entryGroupId },
+    });
+  }
+
+  /** Undo for delete. Idempotent. Money back needs its expense to be live. */
   async restore(userId: string, id: string): Promise<TransactionView> {
     await this.prisma.$transaction(async (tx) => {
       await this.lockRow(tx, userId, id);
       const current = await this.findOwned(tx, userId, id);
       if (!current.deletedAt) return;
-      if (
-        current.type === TransactionType.REFUND &&
-        current.relatedTransactionId
-      ) {
+      if (MONEY_BACK_TYPES.has(current.type) && current.relatedTransactionId) {
         const original = await this.lockedOriginalExpense(
           tx,
           userId,
@@ -550,12 +1004,13 @@ export class TransactionsService {
         );
         if (original.deletedAt) {
           throw LedgerErrors.invalidRelatedTransaction(
-            'Restore the original expense before restoring its refund.',
+            'Restore the original expense first.',
           );
         }
       }
-      await tx.transaction.update({
-        where: { id: current.id },
+      const rows = await this.entryRowsLocked(tx, userId, current);
+      await tx.transaction.updateMany({
+        where: { id: { in: rows.map((r) => r.id) }, deletedAt: { not: null } },
         data: { deletedAt: null },
       });
     });
@@ -587,7 +1042,7 @@ export class TransactionsService {
     const agg = await tx.transaction.aggregate({
       where: {
         relatedTransactionId: expenseId,
-        type: TransactionType.REFUND,
+        type: { in: [...MONEY_BACK_TYPES] },
         deletedAt: null,
         ...(excludeId ? { id: { not: excludeId } } : {}),
       },
@@ -649,10 +1104,10 @@ export class TransactionsService {
 
     let categoryId = draft.categoryId;
 
-    if (draft.type === TransactionType.REFUND && draft.relatedTransactionId) {
+    if (MONEY_BACK_TYPES.has(draft.type) && draft.relatedTransactionId) {
       if (draft.relatedTransactionId === current?.id) {
         throw LedgerErrors.invalidRelatedTransaction(
-          'A refund cannot refer to itself.',
+          'A transaction cannot refer to itself.',
         );
       }
       const original = await this.lockedOriginalExpense(
@@ -662,7 +1117,7 @@ export class TransactionsService {
       );
       if (original.type !== TransactionType.EXPENSE) {
         throw LedgerErrors.invalidRelatedTransaction(
-          'Only an EXPENSE can be refunded.',
+          'Money can only come back for an EXPENSE.',
         );
       }
       if (original.deletedAt) {
@@ -674,8 +1129,12 @@ export class TransactionsService {
       if (draft.occurredAt < original.occurredAt)
         throw LedgerErrors.refundBeforeExpense(original.occurredAt);
       // The amount is not capped: a refund may be partial, or more than was
-      // paid (compensation, cashback on a cancellation).
-      categoryId = categoryId ?? original.categoryId;
+      // paid (compensation, cashback on a cancellation). Refunds and
+      // reimbursements count against the expense's category; cashback is
+      // reward income and keeps its own (optional) income category.
+      if (draft.type !== TransactionType.CASHBACK) {
+        categoryId = categoryId ?? original.categoryId;
+      }
     }
 
     if (categoryId) {

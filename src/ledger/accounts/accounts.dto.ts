@@ -123,7 +123,12 @@ export class UpdateAccountDto {
   @MaxLength(60)
   institution?: string | null;
 
-  @ApiPropertyOptional({ type: String, example: '250000' })
+  @ApiPropertyOptional({
+    type: String,
+    example: '250000',
+    description:
+      'Only while the account has no starting balance yet (openingBalanceLocked = false); it can then be set once. Sending the current value is ignored.',
+  })
   @IsOptional()
   @Transform(toMinorUnits)
   @IsSignedMinorAmount()

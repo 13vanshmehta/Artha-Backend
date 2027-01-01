@@ -2,13 +2,16 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
   "framework": null,
-  "regions": ["sin1"],
+  "regions": [
+    "sin1"
+  ],
   "installCommand": "pnpm install --frozen-lockfile",
   "buildCommand": "pnpm run build:vercel",
   "outputDirectory": "public",
   "functions": {
     "api/index.mjs": {
-      "includeFiles": "prisma/**"
+      "includeFiles": "prisma/**",
+      "maxDuration": 60
     }
   },
   "rewrites": [

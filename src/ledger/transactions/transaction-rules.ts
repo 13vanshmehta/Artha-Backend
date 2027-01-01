@@ -29,6 +29,7 @@ export interface TransactionInput {
   payee?: string | null;
   note?: string | null;
   relatedTransactionId?: string | null;
+  expectedReimbursementMinor?: bigint | null;
 }
 
 /** A fully shaped transaction, ready for ownership checks and persistence. */
@@ -45,6 +46,7 @@ export interface TransactionDraft {
   payee: string | null;
   note: string | null;
   relatedTransactionId: string | null;
+  expectedReimbursementMinor: bigint | null;
 }
 
 type Field = keyof Omit<TransactionInput, 'type'>;
@@ -81,6 +83,7 @@ export const TYPE_RULES: Record<TransactionType, TypeRule> = {
       'accountId',
       'direction',
       'relatedTransactionId',
+      'expectedReimbursementMinor',
     ],
   },
   TRANSFER: {
@@ -90,17 +93,49 @@ export const TYPE_RULES: Record<TransactionType, TypeRule> = {
       'sourceAccountId',
       'destinationAccountId',
     ],
-    forbidden: ['categoryId', 'accountId', 'direction', 'relatedTransactionId'],
+    forbidden: [
+      'categoryId',
+      'accountId',
+      'direction',
+      'relatedTransactionId',
+      'expectedReimbursementMinor',
+    ],
   },
   REFUND: {
-    // A refund is always money back for a specific expense.
+    // A refund is always money back from the merchant for a specific expense.
     required: [
       'amountMinor',
       'occurredAt',
       'destinationAccountId',
       'relatedTransactionId',
     ],
-    forbidden: ['sourceAccountId', 'accountId', 'direction'],
+    forbidden: [
+      'sourceAccountId',
+      'accountId',
+      'direction',
+      'expectedReimbursementMinor',
+    ],
+  },
+  REIMBURSEMENT: {
+    // Someone paying you back (friends, employer). Usually for a specific
+    // expense, but it may arrive for one you never recorded.
+    required: ['amountMinor', 'occurredAt', 'destinationAccountId'],
+    forbidden: [
+      'sourceAccountId',
+      'accountId',
+      'direction',
+      'expectedReimbursementMinor',
+    ],
+  },
+  CASHBACK: {
+    // Rewards credited to you, optionally for the purchase that earned them.
+    required: ['amountMinor', 'occurredAt', 'destinationAccountId'],
+    forbidden: [
+      'sourceAccountId',
+      'accountId',
+      'direction',
+      'expectedReimbursementMinor',
+    ],
   },
   ADJUSTMENT: {
     required: ['amountMinor', 'occurredAt', 'accountId', 'direction', 'note'],
@@ -111,9 +146,23 @@ export const TYPE_RULES: Record<TransactionType, TypeRule> = {
       'relatedTransactionId',
       'paymentMethod',
       'paymentInstrumentId',
+      'expectedReimbursementMinor',
     ],
   },
 };
+
+/** Money coming back for spending: tied to an EXPENSE through relatedTransactionId. */
+export const MONEY_BACK_TYPES: ReadonlySet<TransactionType> = new Set([
+  TransactionType.REFUND,
+  TransactionType.REIMBURSEMENT,
+  TransactionType.CASHBACK,
+]);
+
+/** Types that reduce net spending (refunds and reimbursements; not cashback). */
+export const SPEND_REDUCING_TYPES: readonly TransactionType[] = [
+  TransactionType.REFUND,
+  TransactionType.REIMBURSEMENT,
+];
 
 /** Types whose payee is mandatory: who was paid, or who paid you. */
 export const PAYEE_REQUIRED: ReadonlySet<TransactionType> = new Set([
@@ -132,6 +181,8 @@ export function paymentAccountId(draft: TransactionDraft): string | null {
       return draft.sourceAccountId;
     case TransactionType.INCOME:
     case TransactionType.REFUND:
+    case TransactionType.REIMBURSEMENT:
+    case TransactionType.CASHBACK:
       return draft.destinationAccountId;
     default:
       return null;
@@ -159,6 +210,8 @@ const TYPE_LABEL: Record<TransactionType, string> = {
   TRANSFER: 'a transfer',
   REFUND: 'a refund',
   ADJUSTMENT: 'an adjustment',
+  REIMBURSEMENT: 'a reimbursement',
+  CASHBACK: 'cashback',
 };
 
 /**
@@ -198,6 +251,17 @@ export function buildDraft(input: TransactionInput): TransactionDraft {
     });
   }
 
+  if (
+    isPresent(input.expectedReimbursementMinor) &&
+    isPresent(input.amountMinor) &&
+    (input.expectedReimbursementMinor as bigint) > (input.amountMinor as bigint)
+  ) {
+    violations.push({
+      field: 'expectedReimbursementMinor',
+      message: 'You cannot expect back more than you spent.',
+    });
+  }
+
   if (violations.length > 0) {
     throw LedgerErrors.invalidShape(
       violations.map((v) => v.message).join(' '),
@@ -233,6 +297,7 @@ export function buildDraft(input: TransactionInput): TransactionDraft {
     payee: input.payee ?? null,
     note: input.note ?? null,
     relatedTransactionId: input.relatedTransactionId ?? null,
+    expectedReimbursementMinor: input.expectedReimbursementMinor ?? null,
   };
 }
 
@@ -255,6 +320,7 @@ export function inputFromStored(t: Transaction): TransactionInput {
     payee: t.payee,
     note: t.note,
     relatedTransactionId: t.relatedTransactionId,
+    expectedReimbursementMinor: t.expectedReimbursementMinor,
   };
 }
 
@@ -293,6 +359,9 @@ export function fingerprintDraft(draft: TransactionDraft): string {
     // Appended only when set, so fingerprints of requests made before
     // instruments existed stay unchanged and their retries still replay.
     ...(draft.paymentInstrumentId ? [draft.paymentInstrumentId] : []),
+    ...(draft.expectedReimbursementMinor
+      ? [`er:${draft.expectedReimbursementMinor.toString()}`]
+      : []),
   ]);
   return createHash('sha256').update(canonical).digest('hex');
 }
@@ -303,9 +372,11 @@ export function expectedCategoryType(
 ): 'INCOME' | 'EXPENSE' | null {
   switch (type) {
     case TransactionType.INCOME:
+    case TransactionType.CASHBACK:
       return 'INCOME';
     case TransactionType.EXPENSE:
     case TransactionType.REFUND:
+    case TransactionType.REIMBURSEMENT:
       return 'EXPENSE';
     default:
       return null;

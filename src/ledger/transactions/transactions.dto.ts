@@ -7,6 +7,9 @@ import {
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
+  ValidateNested,
   IsEnum,
   IsIn,
   IsInt,
@@ -221,11 +224,47 @@ class TransactionFieldsDto {
   @ApiPropertyOptional({
     format: 'uuid',
     nullable: true,
-    description: 'REFUND only: the EXPENSE being refunded.',
+    description:
+      'REFUND (required), REIMBURSEMENT or CASHBACK (optional): the EXPENSE it relates to.',
   })
   @IsOptional()
   @IsUUID()
   relatedTransactionId?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: '80000',
+    description:
+      'EXPENSE only: how much of it you expect to be paid back (a work claim, or what friends owe you). null clears.',
+  })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @Transform(toMinorUnits)
+  @IsPositiveMinorAmount()
+  expectedReimbursementMinor?: bigint | null;
+}
+
+/** One part of a purchase paid from several accounts (or income split into several). */
+export class TransactionPaymentDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  accountId!: string;
+
+  @ApiProperty({ type: String, example: '40000' })
+  @Transform(toMinorUnits)
+  @IsPositiveMinorAmount()
+  amountMinor!: bigint;
+
+  @ApiPropertyOptional({ enum: PaymentMethod })
+  @IsOptional()
+  @IsEnum(PaymentMethod)
+  paymentMethod?: PaymentMethod;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  paymentInstrumentId?: string;
 }
 
 export class CreateTransactionDto extends TransactionFieldsDto {
@@ -243,6 +282,19 @@ export class CreateTransactionDto extends TransactionFieldsDto {
   @ApiProperty({ enum: TransactionType })
   @IsEnum(TransactionType)
   type!: TransactionType;
+
+  @ApiPropertyOptional({
+    type: [TransactionPaymentDto],
+    description:
+      'EXPENSE or INCOME only: 2–5 parts when one purchase was paid from several accounts (e.g. cash + UPI). Replaces sourceAccountId/destinationAccountId, paymentMethod and paymentInstrumentId. Recorded as one entry: one row per part sharing entryGroupId. amountMinor, if sent, must equal the sum. clientTransactionId must then be at most 60 characters.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(2)
+  @ArrayMaxSize(5)
+  @ValidateNested({ each: true })
+  @Type(() => TransactionPaymentDto)
+  payments?: TransactionPaymentDto[];
 }
 
 /** Type is immutable; delete and re-create to change it. */
@@ -264,7 +316,7 @@ export class ListTransactionsQueryDto extends DateRangeQueryDto {
   })
   @IsOptional()
   @Transform(toStringList)
-  @ArrayMaxSize(5)
+  @ArrayMaxSize(7)
   @IsEnum(TransactionType, { each: true })
   type?: TransactionType[];
 

@@ -1,6 +1,16 @@
 # AGENTS COORDINATION CHANGELOG
 This changelog documents shared milestones, schema definitions, and contract updates between Frontend and Backend engineering agents.
 
+## [2027-01-01] - Contract 3.0.0: connected money, new ledger types, groups v3, E2E chat
+- **Author:** Backend
+- **Status:** Implemented & tested (backend 123 unit; e2e 72/73 incl. new `connected-money.e2e-spec.ts`; the one failure, `app.e2e` root banner 403, predates this). **Needs migrations `20270101120000`, `20270101120100` (drops `ExpenseGroup.description`), `20270101120200` on production; deploy runs them.**
+- **Full contract:** `docs/CONNECTED_MONEY_CHAT_CONTRACT.md`.
+- **Ledger:** new `REIMBURSEMENT` and `CASHBACK` types; `ADJUSTMENT` retired (422); `expectedReimbursementMinor` on expenses; multi-payment entries (`payments[]`, rows share `entryGroupId`); opening balance set once (`openingBalanceLocked`, 409 `OPENING_BALANCE_LOCKED`); search works on encrypted payee/note again.
+- **Connected money:** paying in a group or friend split records your personal EXPENSE; settlements record REIMBURSEMENT / EXPENSE automatically; optional `myPayment` on every money-moving call; `/personal-sync/*` (preferences, pending, record, reconcile).
+- **Groups:** description removed, `bannerUrl` added, guests need name, email and phone, join codes (`/groups/:id/join-code`).
+- **Chat:** `/chat/*`, E2E encrypted (X25519 + XSalsa20-Poly1305 via tweetnacl), long-poll sync, encrypted chunked media (Postgres or S3-compatible).
+- **Fixes found on the way:** notifications written with unknown `groupId/actorId/expenseId` columns crashed guest auto-link and "I've paid" (`report-paid`); encrypted columns were still VARCHAR(60/120) in the DB, so long payees/institutions returned 500.
+
 ## [2026-12-06] - Groups screen: contract alignment, People hub, settle-with-person, UPI pay, duplicate check, invite preview
 - **Author:** Backend + Frontend (Groups)
 - **Status:** Implemented & tested (backend: 94 unit, 65 e2e incl. new `groups-people.e2e-spec.ts`; frontend `GroupsContract` 17/17, Smart Settle 8/8; the 5 suites that already failed still fail for their old reasons). **Needs migration `20261206150000_user_upi_id` (additive: `User.upiId VARCHAR(100)`) on production before deploying.**

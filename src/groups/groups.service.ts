@@ -41,9 +41,9 @@ export class GroupsService {
       const group = await tx.expenseGroup.create({
         data: {
           name: dto.name.trim(),
-          description: dto.description?.trim() || null,
           category: dto.category ?? GroupCategory.OTHER,
           imageUrl: dto.imageUrl?.trim() || null,
+          bannerUrl: dto.bannerUrl?.trim() || null,
           currency: (dto.currency?.trim() || 'INR').toUpperCase(),
           simplifyDebts: dto.simplifyDebts ?? false,
           allowMemberInvites: dto.allowMemberInvites ?? true,
@@ -92,6 +92,8 @@ export class GroupsService {
           some: { userId, status: GroupMemberStatus.ACTIVE },
         },
       },
+      // The banner is only shown on the group page; keep the list light.
+      omit: { bannerUrl: true },
       include: {
         members: {
           where: { status: GroupMemberStatus.ACTIVE },
@@ -231,12 +233,12 @@ export class GroupsService {
         where: { id: groupId },
         data: {
           ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
-          ...(dto.description !== undefined
-            ? { description: dto.description?.trim() || null }
-            : {}),
           ...(dto.category !== undefined ? { category: dto.category } : {}),
           ...(dto.imageUrl !== undefined
             ? { imageUrl: dto.imageUrl?.trim() || null }
+            : {}),
+          ...(dto.bannerUrl !== undefined
+            ? { bannerUrl: dto.bannerUrl?.trim() || null }
             : {}),
           ...(dto.currency !== undefined
             ? { currency: dto.currency.trim().toUpperCase() }

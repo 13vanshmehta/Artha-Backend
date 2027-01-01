@@ -669,82 +669,20 @@ describe('Ledger (Personal Expense Tracker) E2E', () => {
       ).toBe('REFUND_BEFORE_EXPENSE');
     });
 
-    it('ADJUSTMENT requires an account, an explicit direction and a reason', async () => {
-      expect(
-        shapeError(
-          await txn(
-            u,
-            { type: 'ADJUSTMENT', amountMinor: '100', accountId: cash },
-            400,
-          ),
-        ),
-      ).toEqual(expect.arrayContaining(['direction', 'note']));
-      const badDirection = await txn(
+    it('refuses new ADJUSTMENT rows (retired: they break the ledger)', async () => {
+      const res = await txn(
         u,
         {
-          type: 'ADJUSTMENT',
-          amountMinor: '100',
-          accountId: cash,
-          direction: 'SIDEWAYS',
-          note: 'x',
-        },
-        400,
-      );
-      expect(badDirection.errorCode).toBe('VALIDATION_ERROR');
-      expect(
-        shapeError(
-          await txn(
-            u,
-            {
-              type: 'ADJUSTMENT',
-              amountMinor: '100',
-              accountId: cash,
-              direction: 'INCREASE',
-              note: '   ',
-            },
-            400,
-          ),
-        ),
-      ).toEqual(['note']);
-      expect(
-        shapeError(
-          await txn(
-            u,
-            {
-              type: 'ADJUSTMENT',
-              amountMinor: '100',
-              sourceAccountId: cash,
-              direction: 'INCREASE',
-              note: 'x',
-            },
-            400,
-          ),
-        ),
-      ).toEqual(expect.arrayContaining(['accountId', 'sourceAccountId']));
-
-      const inc = (
-        await txn(u, {
           type: 'ADJUSTMENT',
           amountMinor: '700',
           accountId: cash,
           direction: 'INCREASE',
           note: 'Counted cash',
-        })
-      ).transaction;
-      expect(inc).toMatchObject({
-        accountId: cash,
-        direction: 'INCREASE',
-        destinationAccountId: cash,
-        sourceAccountId: null,
-      });
-      await txn(u, {
-        type: 'ADJUSTMENT',
-        amountMinor: '200',
-        accountId: cash,
-        direction: 'DECREASE',
-        note: 'Lost coin',
-      });
-      expect(await balanceOf(u, cash)).toBe('500');
+        },
+        422,
+      );
+      expect(res.errorCode).toBe('ADJUSTMENTS_RETIRED');
+      expect(await balanceOf(u, cash)).toBe('0');
     });
 
     it('validates money and dates strictly', async () => {

@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaymentMethod } from '@prisma/client';
-import { Transform } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsDateString,
   IsEnum,
@@ -8,7 +8,9 @@ import {
   IsString,
   Matches,
   MaxLength,
+  ValidateNested,
 } from 'class-validator';
+import { MyPaymentDto } from '../../pet/personal-sync.dto';
 import { IsPositiveMinorAmount, toMinorUnits } from '../../../common/money/money';
 
 const PARTICIPANT_KEY =
@@ -59,4 +61,13 @@ export class SettleWithPersonDto {
   @IsString()
   @MaxLength(500)
   notes?: string;
+
+  @ApiPropertyOptional({
+    type: () => MyPaymentDto,
+    description: 'How you paid or received the cash, for your personal tracker.',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => MyPaymentDto)
+  myPayment?: MyPaymentDto;
 }

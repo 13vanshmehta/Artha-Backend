@@ -10,6 +10,7 @@ import { ClientGateGuard } from './common/guards/client-gate.guard';
 import { IpAwareThrottlerGuard } from './common/guards/ip-throttler.guard';
 import { IdempotencyModule } from './common/idempotency/idempotency.module';
 import { validateEnvironment } from './config/env.validation';
+import { ChatModule } from './chat/chat.module';
 import { CollaborativeModule } from './collaborative/collaborative.module';
 import { EmailModule } from './email/email.module';
 import { GroupsModule } from './groups/groups.module';
@@ -59,6 +60,7 @@ import { WhatsAppLinksModule } from './whatsapp-links/whatsapp-links.module';
     GroupsModule,
     LedgerModule,
     CollaborativeModule,
+    ChatModule,
     PhoneVerificationModule,
     PaymentRequestsModule,
     WhatsAppLinksModule,

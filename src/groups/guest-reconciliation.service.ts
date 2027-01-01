@@ -42,9 +42,8 @@ export class GuestReconciliationService {
         },
       });
       if (byEmail) return byEmail;
-      // When an email was explicitly provided for the guest, do not cross-link
-      // to a different email solely by phone number.
-      return null;
+      // No account with this email yet: fall back to the phone number, but only
+      // for users who verified it and chose to be findable by it.
     }
 
     if (cleanPhone) {

@@ -157,7 +157,11 @@ describe('Groups screen: balances, people hub, settle-with-person (E2E)', () => 
     createdGroupIds.push(gid);
     await call(A).post(`/groups/${gid}/members`, { userId: B.id });
     await call(A).post(`/groups/${gid}/members`, { userId: C.id });
-    const guest = data(await call(A).post(`/groups/${gid}/guests`, { displayName: 'Guest Gita' })).guest;
+    const guest = data(await call(A).post(`/groups/${gid}/guests`, {
+      displayName: 'Guest Gita',
+      email: `gita-${randomUUID().slice(0, 8)}@${EMAIL_DOMAIN}`,
+      phoneNumber: '+91 90000 00001',
+    })).guest;
 
     // A pays ₹900 for A, B, C → B and C each owe A ₹300.
     const dinner = await call(A).post('/shared-expenses', {
