@@ -298,7 +298,20 @@ export class CreateTransactionDto extends TransactionFieldsDto {
 }
 
 /** Type is immutable; delete and re-create to change it. */
-export class UpdateTransactionDto extends TransactionFieldsDto {}
+export class UpdateTransactionDto extends TransactionFieldsDto {
+  @ApiPropertyOptional({
+    type: [TransactionPaymentDto],
+    description:
+      'EXPENSE or INCOME only: 1–5 parts that replace how the whole entry was paid. One part makes it a plain single-account transaction. amountMinor, if sent, must equal the sum.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(5)
+  @ValidateNested({ each: true })
+  @Type(() => TransactionPaymentDto)
+  payments?: TransactionPaymentDto[];
+}
 
 export const TRANSACTION_SORTS = [
   'NEWEST',

@@ -31,6 +31,7 @@ import {
   MONEY_BACK_TYPES,
   PAYEE_REQUIRED,
   paymentAccountId,
+  SPEND_REDUCING_TYPES,
   TransactionDraft,
   TransactionInput,
 } from './transaction-rules';
@@ -80,7 +81,12 @@ export interface CreateOptions {
 }
 
 /** Fields that describe the purchase as a whole; edits apply to every row of an entry. */
-const ENTRY_SHARED_FIELDS = ['payee', 'note', 'categoryId', 'occurredAt'] as const;
+const ENTRY_SHARED_FIELDS = [
+  'payee',
+  'note',
+  'categoryId',
+  'occurredAt',
+] as const;
 
 /**
  * Splits `total` across `weights` in proportion, exactly (largest remainder),
@@ -265,43 +271,12 @@ export class TransactionsService {
         'Only an expense or income can be split across accounts.',
       );
     }
-    if (
-      dto.sourceAccountId !== undefined ||
-      dto.destinationAccountId !== undefined ||
-      dto.accountId !== undefined ||
-      dto.paymentMethod !== undefined ||
-      dto.paymentInstrumentId !== undefined
-    ) {
-      throw LedgerErrors.invalidPayments(
-        'When paying from several accounts, put each account inside payments.',
-      );
-    }
     if (dto.clientTransactionId.length > 60) {
       throw LedgerErrors.invalidPayments(
         'clientTransactionId must be at most 60 characters for a multi-payment entry.',
       );
     }
-    const total = payments.reduce((sum, p) => sum + p.amountMinor, 0n);
-    const stated =
-      dto.amountMinor ??
-      (dto.amount !== undefined
-        ? BigInt(Math.round(dto.amount * 100))
-        : undefined);
-    if (stated !== undefined && stated !== total) {
-      throw LedgerErrors.invalidPayments(
-        `The parts add up to ${minorToString(total)}, not ${minorToString(stated)}.`,
-      );
-    }
-    const seen = new Set<string>();
-    for (const p of payments) {
-      const key = `${p.accountId}:${p.paymentInstrumentId ?? p.paymentMethod ?? ''}`;
-      if (seen.has(key)) {
-        throw LedgerErrors.invalidPayments(
-          'The same account and payment method appear twice. Combine them into one part.',
-        );
-      }
-      seen.add(key);
-    }
+    const total = this.checkedPaymentsTotal(dto);
 
     const shared = await this.canonicalFields(userId, dto.type, {
       ...dto,
@@ -409,6 +384,46 @@ export class TransactionsService {
     }
   }
 
+  /** Validates the parts of a multi-account entry and returns their sum. */
+  private checkedPaymentsTotal(
+    dto: CreateTransactionDto | UpdateTransactionDto,
+  ): bigint {
+    const payments = dto.payments ?? [];
+    if (
+      dto.sourceAccountId !== undefined ||
+      dto.destinationAccountId !== undefined ||
+      dto.accountId !== undefined ||
+      dto.paymentMethod !== undefined ||
+      dto.paymentInstrumentId !== undefined
+    ) {
+      throw LedgerErrors.invalidPayments(
+        'When paying from several accounts, put each account inside payments.',
+      );
+    }
+    const total = payments.reduce((sum, p) => sum + p.amountMinor, 0n);
+    const stated =
+      dto.amountMinor ??
+      (dto.amount !== undefined
+        ? BigInt(Math.round(dto.amount * 100))
+        : undefined);
+    if (stated !== undefined && stated !== total) {
+      throw LedgerErrors.invalidPayments(
+        `The parts add up to ${minorToString(total)}, not ${minorToString(stated)}.`,
+      );
+    }
+    const seen = new Set<string>();
+    for (const p of payments) {
+      const key = `${p.accountId}:${p.paymentInstrumentId ?? p.paymentMethod ?? ''}`;
+      if (seen.has(key)) {
+        throw LedgerErrors.invalidPayments(
+          'The same account and payment method appear twice. Combine them into one part.',
+        );
+      }
+      seen.add(key);
+    }
+    return total;
+  }
+
   private async replayEntry(
     userId: string,
     first: TransactionWithRelations & { requestFingerprint: string },
@@ -507,9 +522,7 @@ export class TransactionsService {
     for (const l of links) {
       if (l.sharedExpenseId) {
         const e = expenseById.get(l.sharedExpenseId);
-        const other = e?.directPairKey
-          ?.split(':')
-          .find((id) => id !== userId);
+        const other = e?.directPairKey?.split(':').find((id) => id !== userId);
         originOf.set(l.transactionId, {
           kind: 'SHARED_EXPENSE',
           role: l.linkRole,
@@ -517,7 +530,8 @@ export class TransactionsService {
           settlementId: null,
           groupId: e?.groupId ?? null,
           groupName: e?.group?.name ?? null,
-          counterpartyName: !e?.groupId && other ? (nameOf.get(other) ?? null) : null,
+          counterpartyName:
+            !e?.groupId && other ? (nameOf.get(other) ?? null) : null,
           title: e?.title ?? null,
           yourShareMinor: e
             ? minorToString(
@@ -825,125 +839,308 @@ export class TransactionsService {
     id: string,
     dto: UpdateTransactionDto,
   ): Promise<TransactionView> {
-    const updated = await this.prisma.$transaction(async (tx) => {
-      await this.lockRow(tx, userId, id);
-      const current = await this.findOwned(tx, userId, id);
-      if (current.deletedAt) throw LedgerErrors.transactionDeleted();
-
-      const patch = await this.canonicalFields(userId, current.type, dto);
-      // Moving the entry to another account without choosing a new way to
-      // pay resets the method: the old one may not exist on the new account.
-      const payingAccountChanged =
-        (patch.sourceAccountId !== undefined &&
-          patch.sourceAccountId !== current.sourceAccountId &&
-          (current.type === TransactionType.EXPENSE ||
-            current.type === TransactionType.TRANSFER)) ||
-        (patch.destinationAccountId !== undefined &&
-          patch.destinationAccountId !== current.destinationAccountId &&
-          isInflow(current.type));
-      if (
-        payingAccountChanged &&
-        patch.paymentMethod === undefined &&
-        patch.paymentInstrumentId === undefined
-      ) {
-        patch.paymentMethod = null;
-        patch.paymentInstrumentId = null;
-      }
-      // Choosing a different plain method drops an instrument of another kind.
-      if (
-        patch.paymentMethod !== undefined &&
-        patch.paymentInstrumentId === undefined &&
-        patch.paymentMethod !== current.paymentMethod
-      ) {
-        patch.paymentInstrumentId = null;
-      }
-
-      const draft = buildDraft(mergePatch(inputFromStored(current), patch));
-      // Older entries may have no payee; only block clearing an existing one.
-      if (
-        PAYEE_REQUIRED.has(draft.type) &&
-        !draft.payee &&
-        (current.payee !== null || patch.payee !== undefined)
-      ) {
-        throw LedgerErrors.payeeRequired(draft.type as 'EXPENSE' | 'INCOME');
-      }
-      const resolved = await this.resolveReferences(tx, userId, draft, current);
-
-      // An expense cannot move to after money already came back for it.
-      if (
-        current.type === TransactionType.EXPENSE &&
-        draft.occurredAt > current.occurredAt
-      ) {
-        const firstRefund = await tx.transaction.findFirst({
-          where: {
-            relatedTransactionId: current.id,
-            type: { in: [...MONEY_BACK_TYPES] },
-            deletedAt: null,
-          },
-          orderBy: { occurredAt: 'asc' },
-          select: { occurredAt: true },
-        });
-        if (firstRefund && firstRefund.occurredAt < draft.occurredAt)
-          throw LedgerErrors.refundBeforeExpense(draft.occurredAt);
-      }
-
-      // A multi-payment entry is one purchase: what it was, when, and its
-      // note stay the same on every part.
-      if (current.entryGroupId) {
-        const sharedChanges: Prisma.TransactionUpdateManyMutationInput = {};
-        for (const field of ENTRY_SHARED_FIELDS) {
-          if (patch[field] === undefined) continue;
-          if (field === 'categoryId') {
-            (sharedChanges as Record<string, unknown>).categoryId =
-              resolved.categoryId;
-          } else {
-            (sharedChanges as Record<string, unknown>)[field] = draft[field];
-          }
-        }
-        if (Object.keys(sharedChanges).length > 0) {
-          const { categoryId, ...rest } = sharedChanges as Record<
-            string,
-            unknown
-          >;
-          await tx.transaction.updateMany({
-            where: {
-              userId,
-              entryGroupId: current.entryGroupId,
-              id: { not: current.id },
-            },
-            data: {
-              ...rest,
-              ...(categoryId !== undefined
-                ? { categoryId: categoryId as string }
-                : {}),
-            },
-          });
-        }
-      }
-
-      // requestFingerprint is left as-is: it describes the original create
-      // request, so a late retry of that request still replays cleanly.
-      return tx.transaction.update({
-        where: { id: current.id },
-        data: {
-          amountMinor: draft.amountMinor,
-          occurredAt: draft.occurredAt,
-          categoryId: resolved.categoryId,
-          sourceAccountId: draft.sourceAccountId,
-          destinationAccountId: draft.destinationAccountId,
-          adjustmentDirection: draft.adjustmentDirection,
-          paymentMethod: resolved.paymentMethod,
-          paymentInstrumentId: resolved.paymentInstrumentId,
-          payee: draft.payee,
-          note: draft.note,
-          relatedTransactionId: draft.relatedTransactionId,
-          expectedReimbursementMinor: draft.expectedReimbursementMinor,
-          currency: resolved.currency,
-        },
-        include: TRANSACTION_INCLUDE,
-      });
-    });
+    if (dto.payments !== undefined) {
+      await this.prisma.$transaction((tx) =>
+        this.updatePayments(tx, userId, id, dto),
+      );
+      return this.get(userId, id);
+    }
+    const updated = await this.prisma.$transaction((tx) =>
+      this.updateRow(tx, userId, id, dto),
+    );
     return (await this.serializeMany(userId, [updated]))[0];
+  }
+
+  /**
+   * Edits how a purchase (or income) was paid: the parts sent replace the
+   * entry's parts. Rows are kept where the account matches, so money back
+   * linked to them stays linked; one part turns the entry back into a plain
+   * single-account transaction. The edited row always survives.
+   */
+  private async updatePayments(
+    tx: Tx,
+    userId: string,
+    id: string,
+    dto: UpdateTransactionDto,
+  ): Promise<void> {
+    await this.lockRow(tx, userId, id);
+    const current = await this.findOwned(tx, userId, id);
+    if (current.deletedAt) throw LedgerErrors.transactionDeleted();
+    if (
+      current.type !== TransactionType.EXPENSE &&
+      current.type !== TransactionType.INCOME
+    ) {
+      throw LedgerErrors.invalidPayments(
+        'Only an expense or income can be split across accounts.',
+      );
+    }
+    if (current.source === TransactionSource.SYSTEM) {
+      throw LedgerErrors.invalidPayments(
+        'This was recorded from a group or friend, so it cannot be split across accounts.',
+      );
+    }
+    this.checkedPaymentsTotal(dto);
+    const payments = dto.payments ?? [];
+    const isExpense = current.type === TransactionType.EXPENSE;
+    const accountOf = (t: Transaction) =>
+      isExpense ? t.sourceAccountId : t.destinationAccountId;
+
+    const rows = (await this.entryRowsLocked(tx, userId, current)).filter(
+      (t) => !t.deletedAt,
+    );
+    const expectedTotal = rows.reduce(
+      (sum, t) => sum + (t.expectedReimbursementMinor ?? 0n),
+      0n,
+    );
+    const expected = allocateProportionally(
+      expectedTotal,
+      payments.map((p) => p.amountMinor),
+    );
+
+    // Keep a row for each part: same account first, then any row left over.
+    // The edited row goes first so it is never the one removed.
+    const free = [current, ...rows.filter((t) => t.id !== current.id)];
+    const rowFor: Array<Transaction | undefined> = payments.map((p) => {
+      const at = free.findIndex((t) => accountOf(t) === p.accountId);
+      return at >= 0 ? free.splice(at, 1)[0] : undefined;
+    });
+    for (const [i, row] of rowFor.entries()) {
+      if (!row) rowFor[i] = free.shift();
+    }
+    if (free.some((t) => t.id === current.id)) {
+      const swap = rowFor.length - 1;
+      const other = rowFor[swap] as Transaction;
+      rowFor[swap] = current;
+      free.splice(
+        free.findIndex((t) => t.id === current.id),
+        1,
+        other,
+      );
+    }
+
+    const entryGroupId =
+      payments.length > 1 ? (current.entryGroupId ?? randomUUID()) : null;
+    const shared: UpdateTransactionDto = {
+      ...dto,
+      payments: undefined,
+      amount: undefined,
+    };
+    for (const [i, part] of payments.entries()) {
+      const fields: UpdateTransactionDto = {
+        ...shared,
+        amountMinor: part.amountMinor,
+        ...(isExpense
+          ? { sourceAccountId: part.accountId }
+          : { destinationAccountId: part.accountId }),
+        paymentMethod: part.paymentMethod ?? null,
+        paymentInstrumentId: part.paymentInstrumentId ?? null,
+        ...(isExpense
+          ? {
+              expectedReimbursementMinor: expected[i] > 0n ? expected[i] : null,
+            }
+          : {}),
+      };
+      const row = rowFor[i];
+      if (row) {
+        await this.updateRow(tx, userId, row.id, fields);
+        await tx.transaction.update({
+          where: { id: row.id },
+          data: { entryGroupId },
+        });
+        continue;
+      }
+      const draft = buildDraft(
+        mergePatch(
+          inputFromStored(current),
+          await this.canonicalFields(userId, current.type, fields),
+        ),
+      );
+      const resolved = await this.resolveReferences(tx, userId, draft, {
+        ...current,
+        sourceAccountId: null,
+        destinationAccountId: null,
+      });
+      await tx.transaction.create({
+        data: {
+          userId,
+          ...draft,
+          ...resolved,
+          clientTransactionId: randomUUID(),
+          requestFingerprint: fingerprintDraft(draft),
+          entryGroupId,
+        },
+      });
+    }
+
+    for (const gone of free) {
+      await tx.transaction.updateMany({
+        where: { userId, relatedTransactionId: gone.id },
+        data: { relatedTransactionId: current.id },
+      });
+      await tx.transaction.update({
+        where: { id: gone.id },
+        data: { deletedAt: new Date(), entryGroupId: null },
+      });
+    }
+
+    if (payments.length > 1) {
+      const currencies = await tx.transaction.findMany({
+        where: { userId, entryGroupId, deletedAt: null },
+        select: { currency: true },
+        distinct: ['currency'],
+      });
+      if (currencies.length !== 1) throw LedgerErrors.currencyMismatch();
+    }
+  }
+
+  private async updateRow(
+    tx: Tx,
+    userId: string,
+    id: string,
+    dto: UpdateTransactionDto,
+  ): Promise<TransactionWithRelations> {
+    await this.lockRow(tx, userId, id);
+    const current = await this.findOwned(tx, userId, id);
+    if (current.deletedAt) throw LedgerErrors.transactionDeleted();
+
+    const patch = await this.canonicalFields(userId, current.type, dto);
+    // Moving the entry to another account without choosing a new way to
+    // pay resets the method: the old one may not exist on the new account.
+    const payingAccountChanged =
+      (patch.sourceAccountId !== undefined &&
+        patch.sourceAccountId !== current.sourceAccountId &&
+        (current.type === TransactionType.EXPENSE ||
+          current.type === TransactionType.TRANSFER)) ||
+      (patch.destinationAccountId !== undefined &&
+        patch.destinationAccountId !== current.destinationAccountId &&
+        isInflow(current.type));
+    if (
+      payingAccountChanged &&
+      patch.paymentMethod === undefined &&
+      patch.paymentInstrumentId === undefined
+    ) {
+      patch.paymentMethod = null;
+      patch.paymentInstrumentId = null;
+    }
+    // Choosing a different plain method drops an instrument of another kind.
+    if (
+      patch.paymentMethod !== undefined &&
+      patch.paymentInstrumentId === undefined &&
+      patch.paymentMethod !== current.paymentMethod
+    ) {
+      patch.paymentInstrumentId = null;
+    }
+
+    const draft = buildDraft(mergePatch(inputFromStored(current), patch));
+    // Older entries may have no payee; only block clearing an existing one.
+    if (
+      PAYEE_REQUIRED.has(draft.type) &&
+      !draft.payee &&
+      (current.payee !== null || patch.payee !== undefined)
+    ) {
+      throw LedgerErrors.payeeRequired(draft.type as 'EXPENSE' | 'INCOME');
+    }
+    const resolved = await this.resolveReferences(tx, userId, draft, current);
+
+    // An expense cannot move to after money already came back for it.
+    if (
+      current.type === TransactionType.EXPENSE &&
+      draft.occurredAt > current.occurredAt
+    ) {
+      const firstRefund = await tx.transaction.findFirst({
+        where: {
+          // The date is shared by every part of a multi-account purchase.
+          relatedTransaction: {
+            is: current.entryGroupId
+              ? { userId, entryGroupId: current.entryGroupId }
+              : { id: current.id },
+          },
+          type: { in: [...MONEY_BACK_TYPES] },
+          deletedAt: null,
+        },
+        orderBy: { occurredAt: 'asc' },
+        select: { occurredAt: true },
+      });
+      if (firstRefund && firstRefund.occurredAt < draft.occurredAt)
+        throw LedgerErrors.refundBeforeExpense(draft.occurredAt);
+    }
+
+    // A multi-payment entry is one purchase: what it was, when, and its
+    // note stay the same on every part.
+    if (current.entryGroupId) {
+      const sharedChanges: Prisma.TransactionUpdateManyMutationInput = {};
+      for (const field of ENTRY_SHARED_FIELDS) {
+        if (patch[field] === undefined) continue;
+        if (field === 'categoryId') {
+          (sharedChanges as Record<string, unknown>).categoryId =
+            resolved.categoryId;
+        } else {
+          (sharedChanges as Record<string, unknown>)[field] = draft[field];
+        }
+      }
+      if (Object.keys(sharedChanges).length > 0) {
+        const { categoryId, ...rest } = sharedChanges as Record<
+          string,
+          unknown
+        >;
+        await tx.transaction.updateMany({
+          where: {
+            userId,
+            entryGroupId: current.entryGroupId,
+            id: { not: current.id },
+          },
+          data: {
+            ...rest,
+            ...(categoryId !== undefined
+              ? { categoryId: categoryId as string }
+              : {}),
+          },
+        });
+      }
+    }
+
+    // Money back filed under the expense's old category follows it.
+    if (
+      current.type === TransactionType.EXPENSE &&
+      resolved.categoryId &&
+      resolved.categoryId !== current.categoryId
+    ) {
+      await tx.transaction.updateMany({
+        where: {
+          userId,
+          relatedTransaction: {
+            is: current.entryGroupId
+              ? { userId, entryGroupId: current.entryGroupId }
+              : { id: current.id },
+          },
+          type: { in: [...SPEND_REDUCING_TYPES] },
+          categoryId: current.categoryId,
+        },
+        data: { categoryId: resolved.categoryId },
+      });
+    }
+
+    // requestFingerprint is left as-is: it describes the original create
+    // request, so a late retry of that request still replays cleanly.
+    return tx.transaction.update({
+      where: { id: current.id },
+      data: {
+        amountMinor: draft.amountMinor,
+        occurredAt: draft.occurredAt,
+        categoryId: resolved.categoryId,
+        sourceAccountId: draft.sourceAccountId,
+        destinationAccountId: draft.destinationAccountId,
+        adjustmentDirection: draft.adjustmentDirection,
+        paymentMethod: resolved.paymentMethod,
+        paymentInstrumentId: resolved.paymentInstrumentId,
+        payee: draft.payee,
+        note: draft.note,
+        relatedTransactionId: draft.relatedTransactionId,
+        expectedReimbursementMinor: draft.expectedReimbursementMinor,
+        currency: resolved.currency,
+      },
+      include: TRANSACTION_INCLUDE,
+    });
   }
 
   // ---------------------------------------------------------------- delete / restore
@@ -1103,6 +1300,7 @@ export class TransactionsService {
     const [currency] = currencies;
 
     let categoryId = draft.categoryId;
+    let expenseCategoryId: string | null = null;
 
     if (MONEY_BACK_TYPES.has(draft.type) && draft.relatedTransactionId) {
       if (draft.relatedTransactionId === current?.id) {
@@ -1134,6 +1332,7 @@ export class TransactionsService {
       // reward income and keeps its own (optional) income category.
       if (draft.type !== TransactionType.CASHBACK) {
         categoryId = categoryId ?? original.categoryId;
+        expenseCategoryId = original.categoryId;
       }
     }
 
@@ -1144,11 +1343,22 @@ export class TransactionsService {
       });
       if (!category) throw LedgerErrors.categoryNotFound();
       const unavailable = category.isArchived || category.hiddenBy.length > 0;
-      if (unavailable && category.id !== current?.categoryId) {
-        throw LedgerErrors.categoryArchived();
-      }
       const expected = expectedCategoryType(draft.type);
-      if (expected && category.type !== expected) {
+      if (
+        draft.type === TransactionType.CASHBACK &&
+        category.type !== expected
+      ) {
+        // Released apps send the purchase's category with cashback. Cashback
+        // is reward income, so it is saved without one instead of failing.
+        categoryId = null;
+      } else if (
+        unavailable &&
+        category.id !== current?.categoryId &&
+        // Money can still come back for an expense in a retired category.
+        category.id !== expenseCategoryId
+      ) {
+        throw LedgerErrors.categoryArchived();
+      } else if (expected && category.type !== expected) {
         throw LedgerErrors.categoryTypeMismatch(expected);
       }
     }

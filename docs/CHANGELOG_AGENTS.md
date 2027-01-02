@@ -1,6 +1,14 @@
 # AGENTS COORDINATION CHANGELOG
 This changelog documents shared milestones, schema definitions, and contract updates between Frontend and Backend engineering agents.
 
+## [2027-01-02] - Money back counts on the expense it repays
+- **Author:** Backend + Frontend
+- **Status:** Implemented & tested. No migration. Deploy the backend before the app.
+- **Bug:** a refund or reimbursement reduced spending in the month it was received, so an expense repaid a month later stayed "spent" in its own month and made the later month negative.
+- **Rule (`src/ledger/shared/money-back.ts`, used by summary, home, spend goal and insights):** linked money back counts on the expense's date and category, up to the purchase's cost; the excess counts on the date received. See `API_CONTRACT.md` §3.3.
+- **API:** evidence entries gain `receivedLocalDate`; `linkedRefunds` includes reimbursements; `calcVersion` is `artha-insights-v2`; `PATCH /transactions/:id` accepts `payments`.
+- **Also fixed:** editing a purchase paid from several accounts always failed (400); cashback linked to an expense was refused for its category; refunds were refused once the expense's category was archived; `topPayees` ignored money back; home `savingsRatePercent` left out cashback; a multi-account purchase could be dated after money back linked to another of its parts.
+
 ## [2027-01-01] - Contract 3.0.0: connected money, new ledger types, groups v3, E2E chat
 - **Author:** Backend
 - **Status:** Implemented & tested (backend 123 unit; e2e 72/73 incl. new `connected-money.e2e-spec.ts`; the one failure, `app.e2e` root banner 403, predates this). **Needs migrations `20270101120000`, `20270101120100` (drops `ExpenseGroup.description`), `20270101120200` on production; deploy runs them.**

@@ -18,6 +18,7 @@ import {
   endOfMonth,
   formatLocalDate,
   LocalDate,
+  localDateOf,
   startOfIsoWeek,
   startOfMonth,
   toUtcRange,
@@ -26,6 +27,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AccountsService, AccountView } from '../accounts/accounts.service';
 import { ResolvedRange, resolveClosedRange } from '../shared/date-range';
 import { LedgerErrors } from '../shared/ledger-errors';
+import { moneyBackTouching, placeMoneyBack } from '../shared/money-back';
 import {
   serializeTransaction,
   TRANSACTION_INCLUDE,
@@ -46,6 +48,19 @@ const ACCOUNT_TYPE_ORDER: AccountType[] = [
   AccountType.CREDIT_CARD,
   AccountType.OTHER,
 ];
+
+/**
+ * Part of a refund or reimbursement, placed where it reduces spending: on the
+ * expense it undoes, or on the day received (see shared/money-back.ts).
+ */
+interface SpendCredit {
+  reimbursement: boolean;
+  amountMinor: bigint;
+  at: Date;
+  categoryId: string | null;
+  /** The expense this part undoes; null when it undoes none. */
+  expenseId: string | null;
+}
 
 /** Raw sums for one window. Transfers never enter income/expense/flow. */
 interface FlowTotals {
@@ -137,9 +152,7 @@ function totalsView(t: FlowTotals): TotalsView {
     reimbursementsMinor: minorToString(t.reimbursements),
     cashbackMinor: minorToString(t.cashback),
     netSpendingMinor: minorToString(t.expense - t.refunds),
-    netFlowMinor: minorToString(
-      t.income + t.refunds + t.cashback - t.expense,
-    ),
+    netFlowMinor: minorToString(t.income + t.refunds + t.cashback - t.expense),
     transferVolumeMinor: minorToString(t.transfers),
     adjustments: {
       increaseMinor: minorToString(t.adjustmentIncrease),
@@ -156,6 +169,12 @@ function defaultGroupBy(days: number): GroupBy {
   return 'MONTH';
 }
 
+/** The bucket (its local start date) a local day falls into. */
+function bucketOf(date: LocalDate, groupBy: GroupBy): LocalDate {
+  if (groupBy === 'DAY') return date;
+  return groupBy === 'WEEK' ? startOfIsoWeek(date) : startOfMonth(date);
+}
+
 /** Local dates on which each bucket starts, matching Postgres date_trunc (weeks start Monday). */
 function bucketStarts(
   from: LocalDate,
@@ -163,12 +182,7 @@ function bucketStarts(
   groupBy: GroupBy,
 ): string[] {
   const starts: string[] = [];
-  let cursor =
-    groupBy === 'DAY'
-      ? from
-      : groupBy === 'WEEK'
-        ? startOfIsoWeek(from)
-        : startOfMonth(from);
+  let cursor = bucketOf(from, groupBy);
   while (compareLocalDates(cursor, to) <= 0) {
     starts.push(formatLocalDate(cursor));
     cursor =
@@ -203,10 +217,11 @@ export class AnalyticsService {
       );
     }
 
+    const credits = await this.spendCredits(userId, currency, range);
     const [totals, categories, series] = await Promise.all([
-      this.totals(userId, currency, range),
-      this.byCategory(userId, currency, range),
-      this.series(userId, currency, range, groupBy, buckets),
+      this.totals(userId, currency, range, credits),
+      this.byCategory(userId, currency, range, credits),
+      this.series(userId, currency, range, groupBy, buckets, credits),
     ]);
 
     // Average over days that have actually started: a month in progress is
@@ -265,6 +280,12 @@ export class AnalyticsService {
       ...toUtcRange({ from: lastMonthStart, to: lastMonthSameDay }, timezone),
     };
 
+    // Covers today, this month and last month in one read.
+    const credits = await this.spendCredits(userId, currency, {
+      startUtc: lastMonthToDate.startUtc,
+      endUtc: month.endUtc,
+    });
+
     const [
       monthTotals,
       todayTotals,
@@ -275,17 +296,17 @@ export class AnalyticsService {
       accounts,
       spendGoalRow,
     ] = await Promise.all([
-      this.totals(userId, currency, month),
-      this.totals(userId, currency, today),
-      this.totals(userId, currency, lastMonthToDate),
-      this.byCategory(userId, currency, month),
+      this.totals(userId, currency, month, credits),
+      this.totals(userId, currency, today, credits),
+      this.totals(userId, currency, lastMonthToDate, credits),
+      this.byCategory(userId, currency, month, credits),
       this.prisma.transaction.findMany({
         where: {
           ...this.baseWhere(userId, currency, month),
           type: TransactionType.EXPENSE,
           payee: { not: null },
         },
-        select: { payee: true, amountMinor: true },
+        select: { id: true, payee: true, amountMinor: true },
       }),
       this.prisma.transaction.findMany({
         where: { userId, deletedAt: null },
@@ -340,7 +361,10 @@ export class AnalyticsService {
         savingsRatePercent:
           monthTotals.income > 0n
             ? signedPercentageOf(
-                monthTotals.income + monthTotals.refunds - monthTotals.expense,
+                monthTotals.income +
+                  monthTotals.refunds +
+                  monthTotals.cashback -
+                  monthTotals.expense,
                 monthTotals.income,
               )
             : null,
@@ -378,19 +402,30 @@ export class AnalyticsService {
         transactionCount: todayTotals.count,
       },
       topExpenseCategories: monthCategories.items.slice(0, HOME_TOP_CATEGORIES),
-      /** Where the money went this month, by who was paid (grouped after decrypt). */
+      /** Where the money went this month, by who was paid, net of what came back. */
       topPayees: (() => {
+        const undone = new Map<string, bigint>();
+        for (const c of credits) {
+          if (!c.expenseId) continue;
+          undone.set(
+            c.expenseId,
+            (undone.get(c.expenseId) ?? 0n) + c.amountMinor,
+          );
+        }
         const byPayee = new Map<string, { sum: bigint; count: number }>();
         for (const r of topPayeeRows) {
           const name = (r.payee ?? '').trim();
           if (!name) continue;
           const prev = byPayee.get(name) ?? { sum: 0n, count: 0 };
-          prev.sum += r.amountMinor;
+          prev.sum += r.amountMinor - (undone.get(r.id) ?? 0n);
           prev.count += 1;
           byPayee.set(name, prev);
         }
         return [...byPayee.entries()]
-          .sort((a, b) => (b[1].sum > a[1].sum ? 1 : b[1].sum < a[1].sum ? -1 : 0))
+          .filter(([, stats]) => stats.sum > 0n)
+          .sort((a, b) =>
+            b[1].sum > a[1].sum ? 1 : b[1].sum < a[1].sum ? -1 : 0,
+          )
           .slice(0, HOME_TOP_PAYEES)
           .map(([payee, stats]) => ({
             payee,
@@ -506,7 +541,12 @@ export class AnalyticsService {
       maxDays: 31,
       now,
     });
-    const monthTotals = await this.totals(userId, goalRow.currency, month);
+    const monthTotals = await this.totals(
+      userId,
+      goalRow.currency,
+      month,
+      await this.spendCredits(userId, goalRow.currency, month),
+    );
     const monthNetSpending = monthTotals.expense - monthTotals.refunds;
     const daysElapsed = daysBetween(month.from, month.today) + 1;
     const daysInMonth = daysBetween(month.from, month.to) + 1;
@@ -539,10 +579,61 @@ export class AnalyticsService {
     };
   }
 
+  /** Every refund/reimbursement part that reduces spending inside the window. */
+  private async spendCredits(
+    userId: string,
+    currency: string,
+    range: { startUtc: Date; endUtc: Date },
+  ): Promise<SpendCredit[]> {
+    const rows = await this.prisma.transaction.findMany({
+      where: {
+        userId,
+        currency,
+        deletedAt: null,
+        ...moneyBackTouching(range),
+      },
+      select: {
+        id: true,
+        type: true,
+        amountMinor: true,
+        occurredAt: true,
+        categoryId: true,
+        relatedTransactionId: true,
+      },
+    });
+    const placements = await placeMoneyBack(this.prisma, userId, rows);
+    const credits: SpendCredit[] = [];
+    for (const row of rows) {
+      const placed = placements.get(row.id);
+      const reimbursement = row.type === TransactionType.REIMBURSEMENT;
+      if (placed && placed.appliedMinor > 0n) {
+        credits.push({
+          reimbursement,
+          amountMinor: placed.appliedMinor,
+          at: placed.expenseAt,
+          categoryId: placed.expenseCategoryId,
+          expenseId: placed.expenseId,
+        });
+      }
+      const rest = placed ? placed.excessMinor : row.amountMinor;
+      if (rest > 0n) {
+        credits.push({
+          reimbursement,
+          amountMinor: rest,
+          at: row.occurredAt,
+          categoryId: row.categoryId ?? placed?.expenseCategoryId ?? null,
+          expenseId: null,
+        });
+      }
+    }
+    return credits.filter((c) => c.at >= range.startUtc && c.at < range.endUtc);
+  }
+
   private async totals(
     userId: string,
     currency: string,
     range: ResolvedRange,
+    credits: SpendCredit[],
   ): Promise<FlowTotals> {
     const rows = await this.prisma.transaction.groupBy({
       by: ['type', 'adjustmentDirection'],
@@ -562,12 +653,8 @@ export class AnalyticsService {
           t.expense += sum;
           break;
         case TransactionType.REFUND:
-          t.refunds += sum;
-          break;
         case TransactionType.REIMBURSEMENT:
-          t.refunds += sum;
-          t.reimbursements += sum;
-          break;
+          break; // placed by `credits` below
         case TransactionType.CASHBACK:
           t.cashback += sum;
           break;
@@ -581,49 +668,55 @@ export class AnalyticsService {
           break;
       }
     }
+    for (const c of credits) {
+      if (c.at < range.startUtc || c.at >= range.endUtc) continue;
+      t.refunds += c.amountMinor;
+      if (c.reimbursement) t.reimbursements += c.amountMinor;
+    }
     return t;
   }
 
   /**
-   * Net spending per expense category = expenses − refunds attributed to it.
-   * Refunds carry their expense's category (inherited at write time) unless the
-   * user picked none, in which case they are reported as uncategorised.
+   * Net spending per expense category = expenses − money back attributed to it.
+   * Money that undoes an expense counts in that expense's category; the rest
+   * uses its own category, or is reported as uncategorised when it has none.
    */
   private async byCategory(
     userId: string,
     currency: string,
     range: ResolvedRange,
+    credits: SpendCredit[],
   ): Promise<CategoryBreakdown> {
     const rows = await this.prisma.transaction.groupBy({
-      by: ['categoryId', 'type'],
+      by: ['categoryId'],
       where: {
         ...this.baseWhere(userId, currency, range),
-        type: {
-          in: [
-            TransactionType.EXPENSE,
-            TransactionType.REFUND,
-            TransactionType.REIMBURSEMENT,
-          ],
-        },
+        type: TransactionType.EXPENSE,
       },
       _sum: { amountMinor: true },
     });
 
     const perCategory = new Map<string, { expense: bigint; refunds: bigint }>();
-    let uncategorizedRefunds = 0n;
     for (const row of rows) {
-      const sum = row._sum.amountMinor ?? 0n;
-      if (!row.categoryId) {
-        if (row.type !== TransactionType.EXPENSE) uncategorizedRefunds += sum;
+      if (!row.categoryId) continue;
+      perCategory.set(row.categoryId, {
+        expense: row._sum.amountMinor ?? 0n,
+        refunds: 0n,
+      });
+    }
+    let uncategorizedRefunds = 0n;
+    for (const c of credits) {
+      if (c.at < range.startUtc || c.at >= range.endUtc) continue;
+      if (!c.categoryId) {
+        uncategorizedRefunds += c.amountMinor;
         continue;
       }
-      const entry = perCategory.get(row.categoryId) ?? {
+      const entry = perCategory.get(c.categoryId) ?? {
         expense: 0n,
         refunds: 0n,
       };
-      if (row.type === TransactionType.EXPENSE) entry.expense += sum;
-      else entry.refunds += sum;
-      perCategory.set(row.categoryId, entry);
+      entry.refunds += c.amountMinor;
+      perCategory.set(c.categoryId, entry);
     }
 
     const categories = await this.prisma.category.findMany({
@@ -673,6 +766,7 @@ export class AnalyticsService {
     range: ResolvedRange,
     groupBy: GroupBy,
     buckets: string[],
+    credits: SpendCredit[],
   ): Promise<SeriesPoint[]> {
     const unit = groupBy.toLowerCase();
     const rows = await this.prisma.$queryRaw<
@@ -687,7 +781,7 @@ export class AnalyticsService {
          AND t."currency" = ${currency}
          AND t."occurredAt" >= ${range.startUtc.toISOString()}::timestamptz
          AND t."occurredAt" < ${range.endUtc.toISOString()}::timestamptz
-         AND t."type" IN ('INCOME', 'EXPENSE', 'REFUND', 'REIMBURSEMENT', 'CASHBACK')
+         AND t."type" IN ('INCOME', 'EXPENSE', 'CASHBACK')
        GROUP BY 1, 2`;
 
     const points = new Map(
@@ -702,8 +796,12 @@ export class AnalyticsService {
       const total = BigInt(row.total);
       if (row.type === 'INCOME') point.income += total;
       else if (row.type === 'EXPENSE') point.expense += total;
-      else if (row.type === 'CASHBACK') point.cashback += total;
-      else point.refunds += total;
+      else point.cashback += total;
+    }
+    for (const c of credits) {
+      const day = localDateOf(c.at, range.timezone);
+      const point = points.get(formatLocalDate(bucketOf(day, groupBy)));
+      if (point) point.refunds += c.amountMinor;
     }
     return buckets.map((bucket) => {
       const p = points.get(bucket)!;

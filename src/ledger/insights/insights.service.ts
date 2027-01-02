@@ -12,10 +12,12 @@ import {
   toUtcRange,
 } from '../../common/time/local-calendar';
 import { PrismaService } from '../../prisma/prisma.service';
+import { moneyBackTouching, placeMoneyBack } from '../shared/money-back';
 import { InsightsEvidenceQueryDto, InsightsQueryDto } from './insights.dto';
 import {
   buildInsightsResponse,
   decodeEvidenceRef,
+  inLocalRange,
   INSIGHTS_CALC_VERSION,
   ProjectedEvent,
   projectEvents,
@@ -124,7 +126,11 @@ export class InsightsService {
             userId,
             currency,
             deletedAt: null,
-            occurredAt: { gte: startUtc, lt: endUtc },
+            // Plus money that came back later for an expense in the window.
+            OR: [
+              { occurredAt: { gte: startUtc, lt: endUtc } },
+              moneyBackTouching({ startUtc, endUtc }),
+            ],
           },
           select: TX_SELECT,
           orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
@@ -218,12 +224,15 @@ export class InsightsService {
           userId,
           currency: ref.currency,
           deletedAt: null,
-          occurredAt: { gte: utcRange.startUtc, lt: utcRange.endUtc },
+          OR: [
+            { occurredAt: { gte: utcRange.startUtc, lt: utcRange.endUtc } },
+            moneyBackTouching(utcRange),
+          ],
         },
         select: {
           ...TX_SELECT,
           refunds: {
-            where: { deletedAt: null, type: 'REFUND' },
+            where: { deletedAt: null, type: { in: ['REFUND', 'REIMBURSEMENT'] } },
             select: { id: true, amountMinor: true, occurredAt: true },
           },
         },
@@ -253,7 +262,11 @@ export class InsightsService {
       asOf: now,
     });
 
-    const filtered = this.filterByRef(allProjected, ref);
+    // Money back counts on its expense's day, which may be outside the range.
+    const inRange = allProjected.filter((e) =>
+      inLocalRange(e.dateObj, fromDate, toExclDate),
+    );
+    const filtered = this.filterByRef(inRange, ref);
     const totals = sumTotals(filtered);
 
     // Index refunds by transaction id for linkedRefunds & resultingCostMinor
@@ -271,7 +284,16 @@ export class InsightsService {
       }
     }
 
-    const sortedFiltered = [...filtered].sort((a, b) => {
+    // A refund larger than its expense is two parts; list it once.
+    const byId = new Map<string, ProjectedEvent>();
+    for (const e of filtered) {
+      const seen = byId.get(e.id);
+      byId.set(
+        e.id,
+        seen ? { ...seen, refundMinor: seen.refundMinor + e.refundMinor } : e,
+      );
+    }
+    const sortedFiltered = [...byId.values()].sort((a, b) => {
       const tDiff = b.occurredAt.getTime() - a.occurredAt.getTime();
       if (tDiff !== 0) return tDiff;
       return b.id.localeCompare(a.id);
@@ -295,6 +317,9 @@ export class InsightsService {
         (s, r) => s + r.amountMinor,
         0n,
       );
+      const left = (raw?.amountMinor ?? 0n) - totalLinkedRefunds;
+      const resultingCost =
+        left <= 0n ? 0n : left < e.purchaseMinor ? left : e.purchaseMinor;
       const refundOfRaw = raw?.relatedTransaction;
       const refundOf = refundOfRaw
         ? {
@@ -312,6 +337,7 @@ export class InsightsService {
         sharedExpenseId: e.sharedExpenseId,
         type: e.type,
         localDate: e.localDate,
+        receivedLocalDate: e.receivedLocalDate,
         occurredAt: e.occurredAt.toISOString(),
         payee: e.payee,
         note: e.note,
@@ -331,7 +357,7 @@ export class InsightsService {
         linkedRefunds,
         resultingCostMinor:
           e.purchaseMinor > 0n && linkedRefunds.length > 0
-            ? minorToString(e.purchaseMinor - totalLinkedRefunds)
+            ? minorToString(resultingCost)
             : null,
       };
     });
@@ -399,14 +425,17 @@ export class InsightsService {
     if (txRows.length === 0) return [];
     const txIds = txRows.map((r) => r.id);
 
-    const links = await this.prisma.personalExpenseLink.findMany({
-      where: { userId, transactionId: { in: txIds } },
-      select: {
-        transactionId: true,
-        sharedExpenseId: true,
-        linkRole: true,
-      },
-    });
+    const [links, placements] = await Promise.all([
+      this.prisma.personalExpenseLink.findMany({
+        where: { userId, transactionId: { in: txIds } },
+        select: {
+          transactionId: true,
+          sharedExpenseId: true,
+          linkRole: true,
+        },
+      }),
+      placeMoneyBack(this.prisma, userId, txRows),
+    ]);
     const linkByTx = new Map(links.map((l) => [l.transactionId, l]));
 
     const sharedIds = [
@@ -488,6 +517,8 @@ export class InsightsService {
         payee: r.payee,
         note: r.note,
         relatedTransactionId: r.relatedTransactionId,
+        appliedMinor: placements.get(r.id)?.appliedMinor ?? null,
+        relatedOccurredAt: placements.get(r.id)?.expenseAt ?? null,
         relatedCategoryId: r.relatedTransaction?.category?.id ?? null,
         relatedCategoryName: r.relatedTransaction?.category?.name ?? null,
         relatedCategoryColor: r.relatedTransaction?.category?.color ?? null,

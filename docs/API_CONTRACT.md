@@ -131,8 +131,10 @@ Built-in defaults are deliberately broad. EXPENSE: Food & Dining, Transport, Sho
   - Legacy aliases still accepted and validated like their canonical fields (canonical wins when both are sent): `amount` (major units, ≤ 2 dp), `incurredAt`, `merchant`, `notes`, `originalTransactionId`, `adjustmentDirection`, and `accountId` as the single account of EXPENSE/TRANSFER (source) or INCOME/REFUND (destination).
 - **Which type to use** (the modal's tabs):
   - EXPENSE — money left you to someone else. TRANSFER — money moved between two of *your* accounts (cash → bank deposit, bank → wallet top-up); it is never income or spending. REFUND — money came back for an earlier expense (link it with `relatedTransactionId`). ADJUSTMENT — correct an account's balance to match reality (reason required). INCOME — money earned or received.
+- **Where money back counts** (`/summary`, `/home`, spend goal, `/ledger/insights`): a REFUND or REIMBURSEMENT linked to an expense reduces spending on the **expense's** date and category, up to what the whole purchase cost (all parts of a multi-account entry together). Anything beyond that counts on the date received. Example: ₹1,349 spent on 27 Dec and ₹1,500 paid back on 2 Jan gives December −₹1,349 and January −₹151. Unlinked money back counts on the date received. `refundsMinor`, `netSpendingMinor` and `netFlowMinor` all follow this rule. Account balances, transaction lists and `transactionCount` keep the real cash dates.
+- CASHBACK sent with an expense category is saved without a category. Money can come back for an expense whose category was archived since.
 - `GET /transactions/:id`: Fetch single transaction.
-- `PATCH /transactions/:id`: Update editable fields.
+- `PATCH /transactions/:id`: Update editable fields. `payments` (EXPENSE/INCOME, 1–5 parts) replaces how the whole entry was paid; one part makes it a single-account transaction. `INVALID_PAYMENTS` if the parts do not add up, or the row was recorded from a group. Changing an expense's category also moves its refunds and reimbursements that were in the old category.
 - `DELETE /transactions/:id`: Soft-delete transaction (reverses account balance effect).
 - `POST /transactions/:id/restore`: Restores soft-deleted transaction (Undo flow).
 
@@ -143,7 +145,7 @@ Built-in defaults are deliberately broad. EXPENSE: Food & Dining, Transport, Sho
   - `lastMonthToDate`: `{ from, to, incomeMinor, netSpendingMinor, spendingChangePercent }` — same days of last month; change is signed, `null` when last month had no spending.
   - `todaySpending`: `{ expenseMinor, refundsMinor, netSpendingMinor, transactionCount }`
   - `topExpenseCategories`: `CategoryBreakdownView[]` (top 5)
-  - `topPayees`: `[{ payee, expenseMinor, transactionCount }]` (top 3 this month)
+  - `topPayees`: `[{ payee, expenseMinor, transactionCount }]` (top 3 this month; `expenseMinor` is net of what came back)
   - `recentTransactions`: `TransactionView[]` (latest 5)
   - `accounts`: `AccountView[]`
   - `balances`: `{ totalMinor, assetsMinor, liabilitiesMinor, byType: [{ type, balanceMinor, accountCount }] }` — liabilities = money owed on accounts below zero (credit cards).

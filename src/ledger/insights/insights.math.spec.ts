@@ -409,3 +409,105 @@ describe('Insights math engine — Prompt C exact verification', () => {
     expect(decodeEvidenceRef(`${token}x`, USER_ID, SECRET)).toBeNull(); // tamper rejection!
   });
 });
+
+describe('money back counts on the expense it undoes', () => {
+  const ist = (d: string) => new Date(`${d}T12:00:00+05:30`);
+  const asOf = ist('2027-01-02');
+  const rows: RawInsightsTx[] = [
+    makeTx({
+      id: 'shoes',
+      amountMinor: 134900n,
+      occurredAt: ist('2026-12-27'),
+      categoryId: 'cat-shop',
+      categoryName: 'Shopping',
+    }),
+    makeTx({
+      id: 'back',
+      type: 'REIMBURSEMENT',
+      amountMinor: 150000n,
+      occurredAt: ist('2027-01-02'),
+      sourceAccountId: null,
+      destinationAccountId: 'acc-cash',
+      destinationAccountName: 'Cash',
+      destinationAccountType: 'CASH',
+      categoryId: 'cat-food', // stale: the expense was re-filed later
+      relatedTransactionId: 'shoes',
+      relatedCategoryId: 'cat-shop',
+      relatedCategoryName: 'Shopping',
+      relatedOccurredAt: ist('2026-12-27'),
+      appliedMinor: 134900n,
+    }),
+    makeTx({ id: 'extra', amountMinor: 15000n, occurredAt: ist('2027-01-02') }),
+  ];
+  const build = (period: 'MONTH' | 'YEAR', anchorDate: string) =>
+    buildInsightsResponse({
+      userId: USER_ID,
+      currency: 'INR',
+      timezone: TZ,
+      period,
+      anchorDate,
+      asOf,
+      revision: 'r',
+      rawTransactions: rows,
+      accountsMeta: ACCOUNTS,
+      coverageStart: { year: 2026, month: 12, day: 1 },
+      evidenceSecret: SECRET,
+    });
+
+  it('clears the December purchase and keeps only the extra in January', () => {
+    const dec = build('MONTH', '2026-12-31');
+    expect(dec.summary).toMatchObject({
+      purchasesMinor: '134900',
+      refundsMinor: '134900',
+      netSpendMinor: '0',
+      refundCount: 1,
+    });
+    expect(dec.categories).toHaveLength(1);
+    expect(dec.categories[0]).toMatchObject({
+      key: 'cat-shop',
+      netSpendMinor: '0',
+    });
+    expect(
+      dec.trend.find((p) => p.date === '2026-12-27')!.totals!.netSpendMinor,
+    ).toBe('0');
+
+    const jan = build('MONTH', '2027-01-02');
+    expect(jan.summary).toMatchObject({
+      purchasesMinor: '15000',
+      refundsMinor: '15100',
+      netSpendMinor: '-100',
+    });
+  });
+
+  it('counts a split refund once and leaves friends\u2019 shares out', () => {
+    const params = { userId: USER_ID, currency: 'INR', timezone: TZ, asOf };
+    const events = projectEvents(rows, params);
+    expect(events.filter((e) => e.id === 'back')).toHaveLength(2);
+
+    // Own share 250 of 1000, and friends return exactly their 750: no change.
+    const shared = projectEvents(
+      [
+        makeTx({
+          id: 'bill',
+          amountMinor: 100000n,
+          occurredAt: ist('2026-12-10'),
+          sharedExpenseId: 'sx',
+          linkRole: 'OUTFLOW_PAID',
+          sharedOwnShareMinor: 25000n,
+        }),
+        {
+          ...rows[1],
+          id: 'friends',
+          amountMinor: 75000n,
+          appliedMinor: 75000n,
+          relatedTransactionId: 'bill',
+          relatedOccurredAt: ist('2026-12-10'),
+        },
+      ],
+      params,
+    );
+    expect(shared.reduce((t, e) => t + e.purchaseMinor - e.refundMinor, 0n)).toBe(
+      25000n,
+    );
+  });
+});

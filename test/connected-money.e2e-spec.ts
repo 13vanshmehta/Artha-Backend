@@ -7,6 +7,13 @@ import { ConnectionStatus, UserStatus } from '@prisma/client';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
+import {
+  addMonths,
+  endOfMonth,
+  formatLocalDate,
+  localDateOf,
+  startOfMonth,
+} from '../src/common/time/local-calendar';
 import { configureArthaApp } from '../src/app.setup';
 import { PrismaService } from '../src/prisma/prisma.service';
 // The real client crypto (frontend repo, when checked out next to this one),
@@ -268,6 +275,164 @@ describe('Connected money, ledger types, join codes and chat (E2E)', () => {
     expect((await call(u).patch(`/accounts/${wallet}`, { openingBalanceMinor: '5000' })).status).toBe(200);
     expect((await call(u).patch(`/accounts/${wallet}`, { openingBalanceMinor: '6000' })).status).toBe(409);
     expect(data(await call(u).get(`/accounts/${wallet}`)).account.currentBalanceMinor).toBe('5000');
+  });
+
+  describe('money back in a later month', () => {
+    const TZ = 'Asia/Kolkata';
+    const now = new Date();
+    const today = localDateOf(now, TZ);
+    const lastMonth = addMonths(today, -1); // its first day
+    const lastFrom = formatLocalDate(startOfMonth(lastMonth));
+    const lastTo = formatLocalDate(endOfMonth(lastMonth));
+    const lastMonthAt = new Date(`${lastFrom}T12:00:00+05:30`).toISOString();
+    const summary = async (u: TestUser, from: string, to: string) =>
+      data(await call(u).get(`/summary?period=CUSTOM&from=${from}&to=${to}`).expect(200));
+    const insights = async (u: TestUser, anchor: string) =>
+      data(await call(u).get(`/ledger/insights?period=MONTH&anchor=${anchor}`).expect(200));
+    const create = async (u: TestUser, body: object, status = 201) => {
+      const res = await call(u).post('/transactions', {
+        clientTransactionId: randomUUID(),
+        occurredAt: new Date().toISOString(),
+        ...body,
+      });
+      expect([res.status, res.status === status ? '' : res.body]).toEqual([status, '']);
+      return data(res).transaction;
+    };
+
+    it('clears the month of the expense and keeps only the extra this month', async () => {
+      const u = await createUser('Shoes');
+      const cash = await createAccount(u, { name: 'Wallet cash', type: 'CASH', openingBalanceMinor: '0' });
+      const bank = await createAccount(u, { name: 'HDFC', type: 'BANK', openingBalanceMinor: '500000' });
+      const cats = data(await call(u).get('/categories?type=EXPENSE').expect(200)).categories;
+      const shoes = await create(u, {
+        type: 'EXPENSE', amountMinor: '134900', occurredAt: lastMonthAt,
+        sourceAccountId: bank, paymentMethod: 'UPI', categoryId: cats[0].id, payee: 'Asian Shoes',
+      });
+      const before = await insights(u, lastTo);
+      const back = await create(u, {
+        type: 'REIMBURSEMENT', amountMinor: '150000', destinationAccountId: cash,
+        relatedTransactionId: shoes.id, payee: 'Brother',
+      });
+      await create(u, {
+        type: 'EXPENSE', amountMinor: '15000', sourceAccountId: bank,
+        paymentMethod: 'UPI', categoryId: cats[1].id, payee: 'Brother',
+      });
+
+      const last = await summary(u, lastFrom, lastTo);
+      expect(last.totals).toMatchObject({
+        expenseMinor: '134900', refundsMinor: '134900',
+        reimbursementsMinor: '134900', netSpendingMinor: '0', netFlowMinor: '0',
+      });
+      expect(last.byCategory[0]).toMatchObject({ categoryId: cats[0].id, netSpendingMinor: '0' });
+      expect(last.series.find((p: any) => p.bucket === lastFrom).netSpendingMinor).toBe('0');
+
+      const home = data(await call(u).get('/home').expect(200));
+      expect(home.month).toMatchObject({ expenseMinor: '15000', refundsMinor: '15100', netSpendingMinor: '-100' });
+
+      // Insights agree, and notice the change.
+      const after = await insights(u, lastTo);
+      expect(before.summary.netSpendMinor).toBe('134900');
+      expect(after.summary.netSpendMinor).toBe('0');
+      expect(after.meta.revision).not.toBe(before.meta.revision);
+      const evidence = data(
+        await call(u)
+          .get(`/ledger/insights/evidence?ref=${encodeURIComponent(after.summary.evidenceRef)}`)
+          .expect(200),
+      );
+      expect(evidence.totals.netSpendMinor).toBe('0');
+      expect(evidence.items.find((i: any) => i.id === back.id)).toMatchObject({
+        localDate: lastFrom, receivedLocalDate: formatLocalDate(today), refundMinor: '134900',
+      });
+      expect(evidence.items.find((i: any) => i.id === shoes.id)).toMatchObject({
+        resultingCostMinor: '0',
+        linkedRefunds: [expect.objectContaining({ id: back.id, amountMinor: '150000' })],
+      });
+
+      // Real money did not move dates: balances use what was actually paid.
+      const bal = async (id: string) =>
+        data(await call(u).get(`/accounts/${id}`).expect(200)).account.currentBalanceMinor;
+      expect([await bal(cash), await bal(bank)]).toEqual(['150000', '350100']);
+
+      // Re-filing the expense moves its money back along.
+      await call(u).patch(`/transactions/${shoes.id}`, { categoryId: cats[2].id }).expect(200);
+      expect(data(await call(u).get(`/transactions/${back.id}`)).transaction.categoryId).toBe(cats[2].id);
+
+      // Deleting the reimbursement brings the spending back.
+      await call(u).delete(`/transactions/${back.id}`).expect(200);
+      expect((await summary(u, lastFrom, lastTo)).totals.netSpendingMinor).toBe('134900');
+    });
+
+    it('treats a purchase paid from two accounts as one cost, and edits how it was paid', async () => {
+      const u = await createUser('Parts');
+      const cash = await createAccount(u, { name: 'Notes', type: 'CASH', openingBalanceMinor: '0' });
+      const bank = await createAccount(u, { name: 'SBI', type: 'BANK', openingBalanceMinor: '0' });
+      const third = await createAccount(u, { name: 'ICICI', type: 'BANK', openingBalanceMinor: '0' });
+      const cat = await category(u, 'EXPENSE');
+      const tv = await create(u, {
+        type: 'EXPENSE', occurredAt: lastMonthAt, categoryId: cat, payee: 'Croma', note: 'TV',
+        payments: [
+          { accountId: cash, amountMinor: '20000' },
+          { accountId: bank, amountMinor: '100000', paymentMethod: 'UPI' },
+        ],
+      });
+      // Linked to the ₹200 part only, but it repays the whole purchase.
+      const back = await create(u, {
+        type: 'REIMBURSEMENT', amountMinor: '120000', destinationAccountId: bank, relatedTransactionId: tv.id,
+      });
+      const net = async () => (await summary(u, lastFrom, lastTo)).totals;
+      expect(await net()).toMatchObject({ expenseMinor: '120000', netSpendingMinor: '0' });
+
+      const edit = (body: object) => call(u).patch(`/transactions/${tv.id}`, body);
+      const live = async () =>
+        (await myTransactions(u)).filter((t) => t.type === 'EXPENSE')
+          .map((t) => [t.sourceAccountId, t.amountMinor, t.payee, t.note])
+          .sort((a, b) => Number(a[1]) - Number(b[1]));
+
+      expect((await edit({ amountMinor: '5', payments: [{ accountId: cash, amountMinor: '6' }] })).status).toBe(422);
+      const grown = await edit({
+        amountMinor: '150000', note: '',
+        payments: [
+          { accountId: bank, amountMinor: '90000', paymentMethod: 'UPI' },
+          { accountId: cash, amountMinor: '20000' },
+          { accountId: third, amountMinor: '40000', paymentMethod: 'UPI' },
+        ],
+      });
+      expect([grown.status, grown.status === 200 ? '' : grown.body]).toEqual([200, '']);
+      expect(await live()).toEqual([
+        [cash, '20000', 'Croma', null], [third, '40000', 'Croma', null], [bank, '90000', 'Croma', null],
+      ]);
+      expect(await net()).toMatchObject({ expenseMinor: '150000', netSpendingMinor: '30000' });
+
+      // Back to one account: nothing is counted twice and the link survives.
+      await edit({ amountMinor: '150000', payments: [{ accountId: bank, amountMinor: '150000', paymentMethod: 'UPI' }] }).expect(200);
+      expect(await live()).toEqual([[bank, '150000', 'Croma', null]]);
+      expect(await net()).toMatchObject({ expenseMinor: '150000', netSpendingMinor: '30000' });
+      const after = data(await call(u).get(`/transactions/${back.id}`)).transaction;
+      expect(after.refundOf).toMatchObject({ id: tv.id, isDeleted: false });
+      expect(data(await call(u).get(`/transactions/${tv.id}`)).transaction.entryGroupId).toBeNull();
+    });
+
+    it('accepts cashback filed under the purchase category, and refunds in a retired category', async () => {
+      const u = await createUser('Retired');
+      const bank = await createAccount(u, { name: 'Axis', type: 'BANK', openingBalanceMinor: '0' });
+      const made = await call(u).post('/categories', { name: 'Hobby kit', type: 'EXPENSE', icon: 'tag', color: '#112233' });
+      expect(made.status).toBe(201);
+      const catId = data(made).category.id;
+      const spend = await create(u, {
+        type: 'EXPENSE', amountMinor: '1000', sourceAccountId: bank, paymentMethod: 'UPI', categoryId: catId, payee: 'Shop',
+      });
+      const cashback = await create(u, {
+        type: 'CASHBACK', amountMinor: '10', destinationAccountId: bank, relatedTransactionId: spend.id, categoryId: catId,
+      });
+      expect(cashback.categoryId).toBeNull();
+      await prisma.category.update({ where: { id: catId }, data: { isArchived: true } });
+      const refund = await create(u, {
+        type: 'REFUND', amountMinor: '400', destinationAccountId: bank, relatedTransactionId: spend.id,
+      });
+      expect(refund.categoryId).toBe(catId);
+      // Anything else still cannot use a retired category.
+      await create(u, { type: 'EXPENSE', amountMinor: '5', sourceAccountId: bank, paymentMethod: 'UPI', categoryId: catId, payee: 'x' }, 400);
+    });
   });
 
   it('records one purchase paid from two sources as one entry', async () => {

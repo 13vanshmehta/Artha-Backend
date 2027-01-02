@@ -268,7 +268,10 @@ export interface EvidenceEntry {
   sourceKind: 'PERSONAL' | 'SHARED_EXPENSE';
   sharedExpenseId: string | null;
   type: string;
+  /** The day it counts on: for money back, the day of the expense it undoes. */
   localDate: string;
+  /** Money back counted on its expense's day: the day it actually arrived. */
+  receivedLocalDate: string | null;
   occurredAt: string;
   payee: string;
   note: string | null;

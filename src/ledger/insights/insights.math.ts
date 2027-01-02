@@ -37,7 +37,7 @@ import {
   TrendPoint,
 } from './insights.types';
 
-export const INSIGHTS_CALC_VERSION = 'artha-insights-v1';
+export const INSIGHTS_CALC_VERSION = 'artha-insights-v2';
 const MIN_INR_MATERIALITY_MINOR = 5000n; // ₹50
 const MATERIALITY_BPS = 300n; // 3%
 const MIN_REPEAT_OCCURRENCES = 3;
@@ -101,6 +101,13 @@ export interface RawInsightsTx {
   relatedCategoryName?: string | null;
   relatedCategoryColor?: string | null;
   relatedCategoryIcon?: string | null;
+  /**
+   * REFUND / REIMBURSEMENT linked to a live expense: the part that undoes it
+   * (counted on the expense's date; see shared/money-back.ts). Absent = the
+   * whole amount counts on the date received.
+   */
+  appliedMinor?: bigint | null;
+  relatedOccurredAt?: Date | null;
   /** PersonalExpenseLink metadata when mirrored from Groups/Direct */
   linkRole?: 'OUTFLOW_PAID' | 'PERSONAL_SHARE' | 'SETTLEMENT_PAID' | 'SETTLEMENT_RECEIVED' | 'MONEY_RECEIVED' | null;
   sharedExpenseId?: string | null;
@@ -117,7 +124,10 @@ export interface ProjectedEvent {
   sourceKind: 'PERSONAL' | 'SHARED_EXPENSE';
   sharedExpenseId: string | null;
   type: RawInsightsTx['type'];
+  /** The day it counts on: for money back, the day of the expense it undoes. */
   localDate: string;
+  /** Money back counted on its expense's day: the day it actually arrived. */
+  receivedLocalDate: string | null;
   dateObj: LocalDate;
   occurredAt: Date;
   weekday: number; // 1 = Mon .. 7 = Sun
@@ -396,6 +406,19 @@ export function projectEvents(
   const seenTxIds = new Set<string>();
   const projected: ProjectedEvent[] = [];
 
+  // Hand-linked group expenses count only your own share, so money back first
+  // covers the part that was never counted as your spending.
+  const notCounted = new Map<string, bigint>();
+  for (const row of rawRows) {
+    if (row.type !== 'EXPENSE' || !row.sharedExpenseId) continue;
+    const counted = row.sharedDeleted
+      ? 0n
+      : (row.sharedOwnShareMinor ?? row.amountMinor);
+    if (counted < row.amountMinor) {
+      notCounted.set(row.id, row.amountMinor - counted);
+    }
+  }
+
   // Deterministic order so randomized input order produces identical output
   const sorted = [...rawRows].sort((a, b) => {
     const tDiff = a.occurredAt.getTime() - b.occurredAt.getTime();
@@ -539,12 +562,13 @@ export function projectEvents(
       continue;
     }
 
-    projected.push({
+    const event: ProjectedEvent = {
       id: row.id,
       sourceKind: isSharedExpense ? 'SHARED_EXPENSE' : 'PERSONAL',
       sharedExpenseId: row.sharedExpenseId ?? null,
       type: row.type,
       localDate,
+      receivedLocalDate: null,
       dateObj,
       occurredAt: row.occurredAt,
       weekday,
@@ -569,7 +593,46 @@ export function projectEvents(
       purchaseCount,
       refundCount,
       transferCount,
-    });
+    };
+
+    const applied = refundMinor > 0n ? (row.appliedMinor ?? 0n) : 0n;
+    if (applied <= 0n || !row.relatedOccurredAt) {
+      projected.push(event);
+      continue;
+    }
+
+    // Undo the expense on its own day, in its own category...
+    const uncounted = notCounted.get(row.relatedTransactionId ?? '') ?? 0n;
+    const covers = uncounted < applied ? uncounted : applied;
+    if (covers > 0n) {
+      notCounted.set(row.relatedTransactionId as string, uncounted - covers);
+    }
+    if (applied > covers) {
+      const expenseDay = localDateOf(row.relatedOccurredAt, timezone);
+      const expenseDate = formatLocalDate(expenseDay);
+      projected.push({
+        ...event,
+        ...(row.relatedCategoryId && row.relatedCategoryName
+          ? {
+              categoryKey: row.relatedCategoryId,
+              categoryLabel: row.relatedCategoryName,
+              categoryColor: row.relatedCategoryColor ?? null,
+              categoryIcon: row.relatedCategoryIcon ?? null,
+              categoryKind: 'CATEGORY' as const,
+            }
+          : {}),
+        occurredAt: row.relatedOccurredAt,
+        dateObj: expenseDay,
+        localDate: expenseDate,
+        weekday: isoWeekday(expenseDay),
+        receivedLocalDate: expenseDate === localDate ? null : localDate,
+        refundMinor: applied - covers,
+      });
+    }
+    // ...and leave anything beyond its cost on the day it arrived.
+    if (refundMinor > applied) {
+      projected.push({ ...event, refundMinor: refundMinor - applied });
+    }
   }
 
   return projected;
@@ -588,7 +651,8 @@ export function sumTotals(events: ProjectedEvent[]): Totals & {
   let income = 0n;
   let transfers = 0n;
   let purchaseCount = 0;
-  let refundCount = 0;
+  // One refund can appear as two parts; count it once.
+  const refundIds = new Set<string>();
   let transferCount = 0;
   for (const e of events) {
     purchases += e.purchaseMinor;
@@ -596,9 +660,10 @@ export function sumTotals(events: ProjectedEvent[]): Totals & {
     income += e.incomeMinor;
     transfers += e.transferMinor;
     purchaseCount += e.purchaseCount;
-    refundCount += e.refundCount;
+    if (e.refundCount > 0) refundIds.add(e.id);
     transferCount += e.transferCount;
   }
+  const refundCount = refundIds.size;
   const net = purchases - refunds;
   return {
     purchases,
@@ -1272,7 +1337,7 @@ export function buildInsightsResponse(params: {
     entry.purchases += e.purchaseMinor;
     entry.refunds += e.refundMinor;
     entry.purchaseCount += e.purchaseCount;
-    entry.refundCount += e.refundCount;
+    if (!entry.distinctIds.has(e.id)) entry.refundCount += e.refundCount;
     entry.distinctIds.add(e.id);
     accountAgg.set(e.accountKey, entry);
   }
@@ -1337,7 +1402,7 @@ export function buildInsightsResponse(params: {
     entry.purchases += e.purchaseMinor;
     entry.refunds += e.refundMinor;
     entry.purchaseCount += e.purchaseCount;
-    entry.refundCount += e.refundCount;
+    if (!entry.distinctIds.has(e.id)) entry.refundCount += e.refundCount;
     entry.distinctIds.add(e.id);
     catAgg.set(e.categoryKey, entry);
   }
